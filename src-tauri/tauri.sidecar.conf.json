@@ -1,0 +1,17 @@
+{
+  "bundle": {
+    "targets": ["msi"],
+    "resources": {
+      "../backend/build/models/": "models/",
+      "../backend/build/sidecar/gallery-backend/_internal/": "_internal/"
+    },
+    "externalBin": [
+      "binaries/gallery-backend"
+    ],
+    "windows": {
+      "wix": {
+        "template": "wix/main.wxs"
+      }
+    }
+  }
+}

@@ -1,0 +1,119 @@
+{
+  "deterministic": true,
+  "device": "cuda",
+  "engine_sha256": "8627223c93de6f2c6e77018673280fe6051748d5f8060150dc94c6cbd5a54549",
+  "files_checked_per_run": 407,
+  "opencv": "5.1.0",
+  "originals_unchanged": true,
+  "pass": true,
+  "python": "3.12.14",
+  "python_socket_guard": true,
+  "runs": [
+    {
+      "accepted_groups": {
+        "exact": 24,
+        "near_duplicate": 24,
+        "similar_stack": 61
+      },
+      "accuracy_pass": true,
+      "before_clustering": {
+        "automatic_pairs": 843,
+        "false_merges": 0,
+        "pass": true
+      },
+      "evidence_pairs": 3714,
+      "exact": {
+        "false_negative": 0,
+        "false_positive": 0,
+        "pass": true,
+        "precision": 1.0,
+        "recall": 1.0,
+        "true_positive": 24
+      },
+      "files": 407,
+      "hard_negatives": {
+        "false_merges": 0,
+        "pairs": 588,
+        "pass": true,
+        "rate": 0.0
+      },
+      "near_duplicate": {
+        "false_negative": 14,
+        "false_positive": 0,
+        "pass": true,
+        "precision": 1.0,
+        "recall": 0.9783950617283951,
+        "true_positive": 634
+      },
+      "review_groups": 87,
+      "seconds": 482.156,
+      "signature": "6e1996d30a8001d60f17a14a1babf8955798f08b04ab012643d63995e9a82065",
+      "similar_stack": {
+        "false_negative": 14,
+        "false_positive": 0,
+        "pass": true,
+        "precision": 1.0,
+        "recall": 0.9234972677595629,
+        "true_positive": 169
+      }
+    },
+    {
+      "accepted_groups": {
+        "exact": 24,
+        "near_duplicate": 24,
+        "similar_stack": 61
+      },
+      "accuracy_pass": true,
+      "before_clustering": {
+        "automatic_pairs": 843,
+        "false_merges": 0,
+        "pass": true
+      },
+      "evidence_pairs": 3714,
+      "exact": {
+        "false_negative": 0,
+        "false_positive": 0,
+        "pass": true,
+        "precision": 1.0,
+        "recall": 1.0,
+        "true_positive": 24
+      },
+      "files": 407,
+      "hard_negatives": {
+        "false_merges": 0,
+        "pairs": 588,
+        "pass": true,
+        "rate": 0.0
+      },
+      "near_duplicate": {
+        "false_negative": 14,
+        "false_positive": 0,
+        "pass": true,
+        "precision": 1.0,
+        "recall": 0.9783950617283951,
+        "true_positive": 634
+      },
+      "review_groups": 87,
+      "seconds": 480.25,
+      "signature": "6e1996d30a8001d60f17a14a1babf8955798f08b04ab012643d63995e9a82065",
+      "similar_stack": {
+        "false_negative": 14,
+        "false_positive": 0,
+        "pass": true,
+        "precision": 1.0,
+        "recall": 0.9234972677595629,
+        "true_positive": 169
+      }
+    }
+  ],
+  "split": "independent",
+  "truth_sha256": "660c8b49c26c58b8b999f50e14ebb8c7e7d19d3f18afba9ff46bc6faa245aa18",
+  "versions": {
+    "Pillow": "13.0.0",
+    "numpy": "2.2.6",
+    "safetensors": "0.8.0",
+    "timm": "1.0.32",
+    "torch": "2.14.1+cu126",
+    "torchvision": "0.29.1+cu126"
+  }
+}

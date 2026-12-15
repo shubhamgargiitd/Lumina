@@ -1,0 +1,79 @@
+server:
+  host: "127.0.0.1"
+  port: 8765
+  cors_origins:
+    - "http://localhost:5173"
+    - "http://127.0.0.1:5173"
+    - "tauri://localhost"
+    - "http://tauri.localhost"
+    - "https://tauri.localhost"
+
+ingestion:
+  supported_extensions: [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif", ".heic", ".heif"]
+  thumbnail_max_size: 300
+  thumbnail_quality: 82
+  hash_chunk_bytes: 1048576
+  watcher_enabled: false
+
+hardware:
+  prefer_gpu: true
+  unload_models_between_stages: true
+
+faces:
+  model_name: "buffalo_s"
+  det_size: [640, 640]
+  det_thresh: 0.55
+  min_face_size_px: 32
+  avatar_size_px: 192
+  avatar_padding: 0.25
+  dbscan_eps: 0.42
+  dbscan_min_samples: 2
+  preserve_name_sim_threshold: 0.75
+
+locations:
+  dbscan_eps_km: 5.0
+  dbscan_min_samples: 2
+  trip_gap_hours: 48
+  reverse_geocoder_mode: 1
+
+scenes:
+  model_name: "ViT-B-32"
+  pretrained: "laion2b_s34b_b79k"
+  batch_size_gpu: 48
+  batch_size_cpu: 16
+  zero_shot_threshold: 0.23
+  zero_shot_top_k: 2
+  hdbscan_min_cluster_size: 5
+  hdbscan_min_samples: 3
+  categories:
+    - name: "People & Portraits"
+      prompts:
+        - "a portrait photo of a person"
+        - "a close up photo of people smiling"
+        - "a group photo of friends or family"
+    - name: "Beach & Ocean"
+      prompts:
+        - "a photo of a sandy beach and ocean waves"
+        - "a coastal seaside sunset"
+    - name: "Mountains & Nature"
+      prompts:
+        - "a landscape photo of mountains, forest, or hiking trail"
+        - "scenic nature outdoors with trees and hills"
+    - name: "City & Architecture"
+      prompts:
+        - "a photo of city streets, skyscrapers, and urban buildings"
+        - "historic architecture and monuments"
+    - name: "Food & Dining"
+      prompts:
+        - "a photo of food, a plated meal, or drinks on a restaurant table"
+    - name: "Pets & Animals"
+      prompts:
+        - "a photo of a dog, cat, or wildlife animal"
+    - name: "Documents & Screenshots"
+      prompts:
+        - "a photo of a paper document, receipt, whiteboard, or text page"
+        - "a digital screen capture or UI screenshot"
+    - name: "Night & Indoor Events"
+      prompts:
+        - "a night photo with city lights, fireworks, or evening party"
+        - "an indoor celebration or concert"

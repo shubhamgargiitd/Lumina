@@ -1,0 +1,133 @@
+param([string]$ReleaseDir)
+$ErrorActionPreference = "Stop"
+if (-not ("LuminaWindowProbe" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class LuminaWindowProbe {
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextLength(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    public static IntPtr FindVisibleWindowByTitle(int pid, string expectedTitle) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hWnd, lParam) => {
+            uint winPid;
+            GetWindowThreadProcessId(hWnd, out winPid);
+            if (winPid == (uint)pid && IsWindowVisible(hWnd)) {
+                int len = GetWindowTextLength(hWnd);
+                if (len > 0) {
+                    var sb = new StringBuilder(len + 1);
+                    GetWindowText(hWnd, sb, sb.Capacity);
+                    if (string.Equals(sb.ToString(), expectedTitle, StringComparison.Ordinal)) {
+                        found = hWnd;
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+"@
+}
+$root = Split-Path -Parent $PSScriptRoot
+Push-Location -LiteralPath $root
+$probeDir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("lumina-shell-" + [guid]::NewGuid()))
+$oldData = $env:GALLERY_DATA_DIR
+$oldWebView = $env:WEBVIEW2_USER_DATA_FOLDER
+$oldLocal = $env:LOCALAPPDATA
+$oldOverride = $env:GALLERY_DEV_BACKEND_URL
+$env:GALLERY_DATA_DIR = $probeDir.FullName
+$env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $probeDir.FullName "webview"
+try {
+    $env:GALLERY_DEV_BACKEND_URL = $null
+    $gallery = $probeDir.FullName
+    $executable = 'src-tauri/target/debug/lumina-photo-gallery.exe'
+    $backendPattern = '^python(w)?\.exe$'
+    if ($ReleaseDir) {
+        $executable = Join-Path $ReleaseDir 'lumina-photo-gallery.exe'
+        $backendPattern = '^gallery-backend\.exe$'
+        $env:LOCALAPPDATA = $probeDir.FullName
+        $gallery = Join-Path $probeDir.FullName 'PhotoGallery'
+    }
+    $shell = Start-Process -WindowStyle Hidden -PassThru -FilePath (Resolve-Path $executable) -RedirectStandardOutput (Join-Path $probeDir.FullName 'stdout.log') -RedirectStandardError (Join-Path $probeDir.FullName 'stderr.log')
+    $until = (Get-Date).AddSeconds(30)
+    $galleryHwnd = [IntPtr]::Zero
+    while (-not $shell.HasExited -and $galleryHwnd -eq [IntPtr]::Zero -and (Get-Date) -lt $until) {
+        Start-Sleep -Milliseconds 200
+        $galleryHwnd = [LuminaWindowProbe]::FindVisibleWindowByTitle($shell.Id, "Lumina Photo Gallery")
+    }
+    $until = (Get-Date).AddSeconds(60)
+    do {
+        $snapshot = & backend/.venv/Scripts/python.exe -c "import json,sys; from scripts.verify_startup import process_tree,process_inventory; ps=process_inventory(); print(json.dumps([dict(pid=i,name=ps[i][1]) for i in process_tree(int(sys.argv[1]),ps)]))" $shell.Id
+        if ($LASTEXITCODE -ne 0) { throw "Process enumeration failed" }
+        $tracked = @((ConvertFrom-Json -InputObject $snapshot))
+        $backends = @($tracked | Where-Object { $_.name -match $backendPattern })
+        $openedGallery = Test-Path -LiteralPath (Join-Path $gallery 'gallery.db')
+        $galleryHwnd = [LuminaWindowProbe]::FindVisibleWindowByTitle($shell.Id, "Lumina Photo Gallery")
+        $windowReady = $galleryHwnd -ne [IntPtr]::Zero
+        if (-not ($backends.Count -gt 0 -and $openedGallery -and $windowReady)) { Start-Sleep -Milliseconds 350 }
+    } until (($backends.Count -gt 0 -and $openedGallery -and $windowReady) -or $shell.HasExited -or (Get-Date) -ge $until)
+    if (-not $backends.Count -or -not $openedGallery -or -not $windowReady) {
+        Get-Content -LiteralPath (Join-Path $probeDir.FullName 'stderr.log') -Tail 12
+        $shell.Refresh()
+        throw "Shell readiness timed out. Window='$($shell.MainWindowTitle)' gallery=$openedGallery processes=$($tracked.name -join ', ')"
+    }
+    Write-Host "Observed $($backends.name -join ', ') among $($tracked.Count) descendants."
+    if (-not [LuminaWindowProbe]::PostMessage($galleryHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) { throw "WM_CLOSE was not accepted" }
+    if (-not $shell.WaitForExit(15000)) {
+        Get-Content -LiteralPath (Join-Path $probeDir.FullName 'stdout.log') -Tail 12
+        Get-Content -LiteralPath (Join-Path $probeDir.FullName 'stderr.log') -Tail 12
+        throw "Shell did not exit within 15 seconds"
+    }
+    $monitor = @'
+import sys, time
+from scripts.verify_startup import process_inventory
+pending = set(map(int, sys.argv[1].split(',')))
+started = time.monotonic()
+seen = set()
+while pending:
+    processes = process_inventory()
+    pending.intersection_update(processes)
+    elapsed = time.monotonic() - started
+    for name in ('gallery-backend.exe', 'python.exe', 'msedgewebview2.exe'):
+        if name in sys.argv[2].lower().split(',') and name not in seen and not any(processes[i][1].lower() == name for i in pending):
+            print(f'{name} exited by {elapsed:.2f}s after monitoring began')
+            seen.add(name)
+    if pending and elapsed >= 5:
+        if elapsed >= 15 or any(processes[i][1].lower() != 'msedgewebview2.exe' for i in pending):
+            raise SystemExit(f'Survivors: {[(i, processes[i][1]) for i in pending]}')
+    if pending:
+        time.sleep(.1)
+'@
+    & backend/.venv/Scripts/python.exe -c $monitor ($tracked.pid -join ',') ($tracked.name -join ',')
+    if ($LASTEXITCODE -ne 0) { throw "Shell descendants survived WM_CLOSE" }
+    Write-Host "WM_CLOSE accepted. Shell exited. Tracked survivors: 0."
+} finally {
+    if ($shell -and -not $shell.HasExited) { $shell.Kill(); $shell.WaitForExit() }
+    $env:GALLERY_DATA_DIR = $oldData
+    $env:LOCALAPPDATA = $oldLocal
+    $env:GALLERY_DEV_BACKEND_URL = $oldOverride
+    $env:WEBVIEW2_USER_DATA_FOLDER = $oldWebView
+    Pop-Location
+}

@@ -1,0 +1,91 @@
+# Lumina Photo Gallery
+
+Local, offline desktop photo gallery application built with **Tauri v2**, **React + TypeScript + Tailwind CSS**, and a **Python FastAPI + SQLite (WAL)** AI indexing backend.
+
+## Features
+- **Incremental Indexing (`backend/ingest.py`, `backend/db.py`):** SHA-256 deduplication skips unchanged files, safely ignores corrupt images/missing EXIF, and caches `300px` WebP thumbnails.
+- **People Clustering (`backend/pipelines/faces.py`):** `insightface` (`buffalo_s`) with `onnxruntime` (CUDA GPU when available, CPU fallback) + cosine `DBSCAN` clustering and cropped WebP face avatars.
+- **Trips & Locations (`backend/pipelines/locations.py`):** `DBSCAN` (`metric="haversine"`) on EXIF GPS coordinates, automatic split at >48h gaps, and offline naming via `reverse_geocoder`.
+- **Scenes & Categories (`backend/pipelines/scenes.py`):** Memory-safe batched `open_clip` (`ViT-B-32`) encoding, configurable zero-shot category prompts in `backend/config.yaml`, and unsupervised `HDBSCAN` visual theme discovery.
+- **Desktop UI (`frontend/`, `src-tauri/`):** Splash screen polling `/health`, native OS folder picker (`tauri-plugin-dialog`), `@tanstack/react-virtual` virtualized photo grid, full-res Lightbox with EXIF & face boxes, live SSE progress bar (`/events/progress`), and automatic backend process cleanup on exit (`tauri-plugin-shell`).
+
+## Development Quickstart
+
+For the standalone offline grouping engine, see [Precision-first photo grouping](GROUPING.md).
+It writes a separate SQLite database and includes a [labeled accuracy benchmark](grouping_benchmark/README.md).
+The desktop gallery continues to use its existing pipeline.
+
+### Start from source on Windows
+
+Run `npm run dev` from the repository root. Before Tauri starts, the
+`predev` script checks the root CLI and frontend dependencies against their
+npm lockfiles. It runs `npm ci` for missing or mismatched installations and
+uses `uv sync` with Python 3.12 in `backend/.venv`. The first sync creates
+`backend/uv.lock`. Subsequent launches enforce that lock. An explicit
+`GALLERY_DEV_BACKEND_URL` skips local Python setup.
+
+The first run requires registry access or populated package caches.
+On success, Tauri starts Vite at 127.0.0.1:5173 and runs the backend from
+source. No installer is created. Run `npm run test:dev` to check the
+dependency setup logic offline using temporary fixtures.
+
+### Restore on Windows x64
+
+Use a checkout on C with Node 22.16+, npm, uv, Python 3.12, Rust MSVC,
+Visual Studio C++ build tools and the offline model files in `data/models`.
+Use an x64 developer PowerShell with the MSVC linker first on PATH.
+The CUDA tests require an NVIDIA GPU and compatible driver.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/restore.ps1
+```
+
+The first run needs PyPI, the PyTorch CUDA 12.6 index, npm and any missing
+Cargo crates. It creates `backend/uv.lock` if absent. Review and commit that
+file after a successful restore. Later runs enforce it with `uv sync --locked`.
+The project uses the GPU ONNX Runtime wheel for both GPU and CPU execution.
+Installing the CPU wheel alongside it can overwrite the same Python module.
+Both npm projects use `npm ci` and Cargo tests use `--locked`.
+
+Add `-Build` only for the final package. Keep the MSI together with
+all external CAB files under `src-tauri/target/release/bundle/msi`.
+To test a staged backend without downloading packages, run
+`backend\.venv\Scripts\python.exe scripts/verify_release.py`. This uses the
+Python standard library, Node 22.16+ and disposable galleries to exercise CPU
+and CUDA inference, image search, thumbnail retrieval and graceful shutdown.
+Each mode restarts the backend against the same temporary database to check
+settings, photo IDs, thumbnail availability and the original fixture bytes.
+The CPU pass checks the TypeScript HTTP client against the running backend's
+OpenAPI schema. Only native IPC and file dialog imports are stubbed in that
+check. The source check still uses esbuild and the development Python environment.
+
+### Check an existing Windows build
+
+In PowerShell, set `$release` to the directory containing both executables,
+`_internal` and `models`. The desktop check requires an interactive Windows
+session. It starts with an isolated WebView profile and gallery.
+
+```powershell
+$release = (Resolve-Path 'src-tauri/target/release').Path
+backend\.venv\Scripts\python.exe scripts/verify_release.py --release $release
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify_shell.ps1 -ReleaseDir $release
+```
+
+Use `--device cpu` to test on a machine without CUDA. To check a split MSI,
+pass the full installer path to `scripts/verify_installer.ps1 -Msi` and the
+matching staged application directory to `-ReleaseDir`. This checks the file
+identifiers and sizes in the external cabinets against the MSI, compares both
+executable hashes and writes SHA256SUMS.txt next to the package. It uses the
+WiX 3.14.1 deployment libraries in Tauri's cache. Supply `-WixDir` to use
+another installed copy. Installation and uninstallation still require a
+separate test in a clean Windows profile.
+
+### Backend tests
+```powershell
+backend\.venv\Scripts\python.exe -m pytest backend\tests -v
+```
+
+### Packaging as a PyInstaller Sidecar
+```powershell
+npm run build:sidecar
+```

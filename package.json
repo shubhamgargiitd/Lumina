@@ -1,0 +1,17 @@
+{
+  "name": "lumina-photo-gallery-workspace",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build:desktop": "powershell -ExecutionPolicy Bypass -File scripts/build_desktop.ps1",
+    "tauri": "powershell -ExecutionPolicy Bypass -File scripts/dev.ps1",
+    "predev": "node scripts/ensure-dev.mjs",
+    "test:dev": "node --test scripts/ensure-dev.test.mjs",
+    "dev": "powershell -ExecutionPolicy Bypass -File scripts/dev.ps1 dev",
+    "build": "npm run build:sidecar",
+    "build:sidecar": "powershell -ExecutionPolicy Bypass -File scripts/build_sidecar.ps1 && powershell -ExecutionPolicy Bypass -File scripts/dev.ps1 build --config src-tauri/tauri.sidecar.conf.json"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.4.0"
+  }
+}

@@ -1,0 +1,6 @@
+-r ../lumina_grouping/requirements.txt
+# Setup and test tools. No RAW decoder is needed to evaluate a prepared suite.
+pytest==9.2.0
+requests==2.34.2
+rawpy==0.28.0
+tifffile==2026.12.12

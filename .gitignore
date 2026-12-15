@@ -1,0 +1,23 @@
+# Python
+backend/.venv/
+backend/build/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime data & cached ML weights
+data/
+
+# Node / Frontend
+/node_modules/
+frontend/*.tsbuildinfo
+frontend/node_modules/
+frontend/dist/
+
+# Tauri / Rust
+/release-archive/
+/Lumina.exe
+/Lumina-V*.exe
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/*.exe
