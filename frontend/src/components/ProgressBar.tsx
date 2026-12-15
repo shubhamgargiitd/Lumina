@@ -1,73 +1,101 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, Loader2, X } from "lucide-react";
 import type { ProgressEventPayload } from "../api/types";
+import { deriveProgressDisplay } from "../hooks/progressUtils";
 
 interface ProgressBarProps {
   progress: ProgressEventPayload | null;
 }
 
-const STAGE_LABELS: Record<string, string> = {
-  scanning: "Scanning folders",
-  grouping: "Grouping similar photos",
-  ingesting: "Indexing & Thumbnails",
-  faces: "Detecting & Grouping Faces",
-  locations: "Clustering Trips",
-  scenes: "Analyzing Scenes",
-  complete: "Indexing Complete",
-  error: "Indexing Error",
-};
-
 export function ProgressBar({ progress }: ProgressBarProps) {
-  const [dismissedJobId, setDismissedJobId] = useState<string | null>(null);
+  const [dismissedKey, setDismissedKey] = useState<string | null>(null);
+  const display = deriveProgressDisplay(progress);
 
   useEffect(() => {
-    if (!progress || progress.state !== "complete" || !progress.job_id) return;
-    const jobId = progress.job_id;
-    const timer = window.setTimeout(() => setDismissedJobId(jobId), 4500);
+    if (!display) return;
+    if (display.isRunning) {
+      setDismissedKey(null);
+      return;
+    }
+    if (!display.isComplete) return;
+    const key = display.dismissKey;
+    const timer = window.setTimeout(() => setDismissedKey(key), 4500);
     return () => window.clearTimeout(timer);
-  }, [progress]);
+  }, [display?.isRunning, display?.isComplete, display?.dismissKey]);
 
-  if (!progress || progress.state === "idle") return null;
-  if (progress.state === "complete" && progress.job_id === dismissedJobId) {
+  if (!display) return null;
+  if (!display.isRunning && display.dismissKey === dismissedKey) {
     return null;
   }
 
-  const isRunning = progress.state === "running";
-  const isError = progress.state === "error";
-  const stageLabel = STAGE_LABELS[progress.stage] ?? progress.stage;
-
   return (
-    <div className="pointer-events-auto border-t border-zinc-800/90 bg-zinc-900/95 px-5 py-2.5 backdrop-blur">
+    <div
+      role={display.isError ? "alert" : "status"}
+      aria-live={display.isError ? "assertive" : "polite"}
+      className={
+        display.isError
+          ? "pointer-events-auto border-t border-rose-500/40 bg-zinc-900/95 px-5 py-2.5 backdrop-blur"
+          : "pointer-events-auto border-t border-zinc-800/90 bg-zinc-900/95 px-5 py-2.5 backdrop-blur"
+      }
+    >
       <div className="flex items-center justify-between gap-4 text-xs">
         <div className="flex min-w-0 items-center gap-2.5">
-          {isRunning && (
+          {display.isRunning && (
             <Loader2 className="h-4 w-4 shrink-0 animate-spin text-indigo-400" />
           )}
-          {progress.state === "complete" && (
+          {display.isComplete && (
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
           )}
-          {isError && (
+          {display.isError && (
             <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
           )}
-          <span className="font-semibold text-zinc-100">{stageLabel}</span>
-          <span className="truncate text-zinc-400">{progress.message}</span>
+          <span
+            className={
+              display.isError
+                ? "shrink-0 font-semibold text-rose-200"
+                : "shrink-0 font-semibold text-zinc-100"
+            }
+          >
+            {display.stageLabel}
+          </span>
+          {display.message && (
+            <span
+              title={display.message}
+              className={
+                display.isError
+                  ? "truncate text-rose-200/80"
+                  : "truncate text-zinc-400"
+              }
+            >
+              {display.message}
+            </span>
+          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-3 text-[11px] tabular-nums text-zinc-400">
-          {progress.total > 0 && isRunning && (
-            <span>
-              {progress.current} / {progress.total} ({Math.round(progress.percent)}%)
+          {display.isRunning &&
+            (!display.isIndeterminate && display.percent !== null ? (
+              <span>
+                {display.current} / {display.total} ({Math.round(display.percent)}%)
+              </span>
+            ) : (
+              <span className="text-indigo-300/90">Working…</span>
+            ))}
+          <span>+{display.stats.new_photos} new</span>
+          <span>{display.stats.skipped_photos} cached</span>
+          {display.stats.faces_detected > 0 && (
+            <span>{display.stats.faces_detected} faces</span>
+          )}
+          {display.stats.errors > 0 && (
+            <span className="text-rose-300">
+              {display.stats.errors}{" "}
+              {display.stats.errors === 1 ? "error" : "errors"}
             </span>
           )}
-          <span>+{progress.stats.new_photos} new</span>
-          <span>{progress.stats.skipped_photos} cached</span>
-          {progress.stats.faces_detected > 0 && (
-            <span>{progress.stats.faces_detected} faces</span>
-          )}
-          {!isRunning && (
+          {!display.isRunning && (
             <button
               type="button"
-              onClick={() => setDismissedJobId(progress.job_id)}
+              onClick={() => setDismissedKey(display.dismissKey)}
               className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200 cursor-pointer"
               aria-label="Dismiss status"
             >
@@ -77,11 +105,31 @@ export function ProgressBar({ progress }: ProgressBarProps) {
         </div>
       </div>
 
-      {isRunning && (
-        <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-zinc-800">
+      {display.isRunning && (
+        <div
+          role="progressbar"
+          aria-label={display.stageLabel}
+          aria-valuemin={display.isIndeterminate ? undefined : 0}
+          aria-valuemax={display.isIndeterminate ? undefined : 100}
+          aria-valuenow={
+            display.isIndeterminate || display.percent === null
+              ? undefined
+              : Math.round(display.percent)
+          }
+          aria-valuetext={display.isIndeterminate ? "In progress" : undefined}
+          className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-zinc-800"
+        >
           <div
-            className="h-full rounded-full bg-indigo-500 transition-all duration-200"
-            style={{ width: `${Math.max(4, Math.min(100, progress.percent))}%` }}
+            className={
+              display.isIndeterminate
+                ? "h-full w-full animate-pulse rounded-full bg-indigo-500/75"
+                : "h-full rounded-full bg-indigo-500 transition-all duration-200"
+            }
+            style={
+              display.isIndeterminate
+                ? undefined
+                : { width: `${display.barWidthPercent}%` }
+            }
           />
         </div>
       )}

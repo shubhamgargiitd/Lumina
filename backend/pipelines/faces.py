@@ -12,7 +12,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageOps
-from sklearn.cluster import DBSCAN
 
 from backend.config import FacesConfig, HardwareConfig
 from backend.db import Database, blob_to_vector, vector_to_blob
@@ -482,6 +481,7 @@ def run_face_pipeline(
             return {"faces_detected": total_detected_now, "people_clusters": count}
 
         matrix = np.vstack(valid_vecs)
+        from sklearn.cluster import DBSCAN
         labels = DBSCAN(
             eps=cfg.dbscan_eps,
             min_samples=cfg.dbscan_min_samples,

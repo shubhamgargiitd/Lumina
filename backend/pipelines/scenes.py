@@ -13,9 +13,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-import torch
 from PIL import Image, ImageOps
-from sklearn.cluster import HDBSCAN
 
 from backend.config import HardwareConfig, ScenesConfig
 from backend.db import Database, blob_to_vector, vector_to_blob
@@ -25,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 
 def _select_torch_device(prefer_gpu: bool) -> torch.device:
+    import torch
     if prefer_gpu and torch.cuda.is_available():
         return torch.device("cuda")
     return torch.device("cpu")
@@ -80,6 +79,7 @@ def _encode_category_prompts(
 
     names: List[str] = []
     category_vectors: List[np.ndarray] = []
+    import torch
 
     with torch.inference_mode():
         for cat in cfg.categories:
@@ -142,6 +142,7 @@ def _preprocess_batch_tensors(
     if not tensors:
         return [], None
 
+    import torch
     batch_tensor = torch.stack(tensors)
     if pin_memory:
         try:
@@ -158,6 +159,7 @@ def _encode_tensor_batch(
     device: torch.device,
 ) -> List[Tuple[int, bytes]]:
     """Run CLIP image encoding on a pre-stacked CPU tensor."""
+    import torch
     batch_tensor = cpu_tensor.to(device, non_blocking=(device.type == "cuda"))
     with torch.inference_mode():
         if device.type == "cuda":
@@ -180,6 +182,8 @@ def run_scene_pipeline(
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, int]:
     """Encodes pending photos in memory-safe batches using open_clip, assigns zero-shot categories, and discovers HDBSCAN themes."""
+    import torch
+    from sklearn.cluster import HDBSCAN
     thumbs_dir = data_dir / "thumbnails"
     pending = db.get_pending_clip_photos()
 

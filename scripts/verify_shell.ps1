@@ -1,4 +1,5 @@
-param([string]$ReleaseDir)
+param([string]$ReleaseDir, [string]$WorkspaceExe)
+if ($ReleaseDir -and $WorkspaceExe) { throw "Choose one executable type." }
 $ErrorActionPreference = "Stop"
 if (-not ("LuminaWindowProbe" -as [type])) {
     Add-Type -TypeDefinition @"
@@ -63,6 +64,7 @@ try {
     $env:GALLERY_DEV_BACKEND_URL = $null
     $gallery = $probeDir.FullName
     $executable = 'src-tauri/target/debug/lumina-photo-gallery.exe'
+    if ($WorkspaceExe) { $executable = $WorkspaceExe }
     $backendPattern = '^python(w)?\.exe$'
     if ($ReleaseDir) {
         $executable = Join-Path $ReleaseDir 'lumina-photo-gallery.exe'
@@ -70,6 +72,7 @@ try {
         $env:LOCALAPPDATA = $probeDir.FullName
         $gallery = Join-Path $probeDir.FullName 'PhotoGallery'
     }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
     $shell = Start-Process -WindowStyle Hidden -PassThru -FilePath (Resolve-Path $executable) -RedirectStandardOutput (Join-Path $probeDir.FullName 'stdout.log') -RedirectStandardError (Join-Path $probeDir.FullName 'stderr.log')
     $until = (Get-Date).AddSeconds(30)
     $galleryHwnd = [IntPtr]::Zero
@@ -94,6 +97,29 @@ try {
         throw "Shell readiness timed out. Window='$($shell.MainWindowTitle)' gallery=$openedGallery processes=$($tracked.name -join ', ')"
     }
     Write-Host "Observed $($backends.name -join ', ') among $($tracked.Count) descendants."
+    if ($WorkspaceExe) {
+        $python = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($shell.Id) AND Name='python.exe'"
+        if (!$python -or !$python.CommandLine.Contains($gallery) -or $python.CommandLine -notmatch '--port (\d+)') {
+            throw 'Unable to identify isolated backend'
+        }
+        $url = "http://127.0.0.1:$($Matches[1])"
+        do {
+            try { $health = Invoke-RestMethod "$url/health" -TimeoutSec 2 }
+            catch { Start-Sleep -Milliseconds 200 }
+        } until ($health.db_ready -or $timer.Elapsed.TotalSeconds -gt 60)
+        if (!$health.db_ready) { throw 'Catalog startup failed' }
+        Write-Host "Window and catalog ready by $($timer.ElapsedMilliseconds) ms"
+        $backup = Invoke-RestMethod "$url/api/backups" -Method Post -TimeoutSec 10
+        if (!$backup.latest -or !(Test-Path -LiteralPath (Join-Path "$gallery\backups" $backup.latest))) {
+            throw 'No isolated backup produced'
+        }
+        do {
+            $health = Invoke-RestMethod "$url/health" -TimeoutSec 5
+            if ($health.hardware_pending) { Start-Sleep -Milliseconds 250 }
+        } until (!$health.hardware_pending -or $timer.Elapsed.TotalSeconds -gt 90)
+        if ($health.hardware_pending) { throw 'Hardware detection timed out' }
+        Write-Host "Backup verified. Hardware provider $($health.hardware.onnx_provider)"
+    }
     if (-not [LuminaWindowProbe]::PostMessage($galleryHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) { throw "WM_CLOSE was not accepted" }
     if (-not $shell.WaitForExit(15000)) {
         Get-Content -LiteralPath (Join-Path $probeDir.FullName 'stdout.log') -Tail 12

@@ -5,7 +5,6 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from sklearn.cluster import DBSCAN
 
 from backend.config import LocationsConfig
 from backend.db import Database
@@ -71,6 +70,7 @@ def run_location_pipeline(
     coords_rad = np.radians(coords_deg)
     eps_rad = float(cfg.dbscan_eps_km) / EARTH_RADIUS_KM
 
+    from sklearn.cluster import DBSCAN
     labels = DBSCAN(
         eps=eps_rad,
         min_samples=cfg.dbscan_min_samples,

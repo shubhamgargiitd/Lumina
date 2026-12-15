@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import { Cpu, Database, Loader2, RefreshCw, Save, Trash2, X } from "lucide-react";
 import {
+  type BackupStatus,
+  createBackup,
+  fetchBackups,
   fetchCacheStats,
   fetchHealth,
   fetchSettings,
@@ -31,12 +34,33 @@ export function SettingsModal({
   const [reclustering, setReclustering] = useState(false);
   const [cacheStats, setCacheStats] = useState<CacheStatsResponse | null>(null);
   const [rebuildingCache, setRebuildingCache] = useState(false);
+  const [backups, setBackups] = useState<BackupStatus | null>(null);
+  const [backingUp, setBackingUp] = useState(false);
+  const [backupNotice, setBackupNotice] = useState("");
+
+  async function saveBackup() {
+    setBackingUp(true);
+    setBackupNotice("");
+    try {
+      setBackups(await createBackup(baseUrl));
+      setBackupNotice("Catalog backup verified.");
+    } catch (err) {
+      setBackupNotice(err instanceof Error ? err.message : "Could not back up the catalog.");
+    } finally {
+      setBackingUp(false);
+    }
+  }
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    void fetchBackups(baseUrl).then(result => {
+      if (!cancelled) setBackups(result);
+    }).catch(() => {
+      if (!cancelled) setBackupNotice("Backup status unavailable.");
+    });
     void Promise.all([fetchSettings(baseUrl), fetchCacheStats(baseUrl).catch(() => null)])
       .then(([res, statsRes]) => {
         if (!cancelled) {
@@ -171,6 +195,22 @@ export function SettingsModal({
               )}
             </div>
           </div>
+
+          <section className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-semibold text-zinc-200">Catalog backups</h3>
+              <button type="button" disabled={backingUp} onClick={() => void saveBackup()}
+                className="rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:opacity-50">
+                {backingUp ? "Verifying…" : "Back up now"}
+              </button>
+            </div>
+            <p className="text-zinc-400">Keeps seven automatic copies of your catalog, including people and stack corrections. Manual backups stay until you remove them. Photos are stored separately.</p>
+            {backups && <p className="text-zinc-200" title={backups.latest ?? undefined}>
+              {backups.latest_ms ? "Last saved " + new Date(backups.latest_ms).toLocaleString() : "No backups yet"}
+            </p>}
+            <p className="text-zinc-400">Look in the backups folder next to gallery.db. See DESKTOP.md for recovery instructions.</p>
+            <div role="status" className="text-indigo-200">{backupNotice || backups?.warning}</div>
+          </section>
 
           {loading ? (
             <div className="flex items-center justify-center py-8">

@@ -1215,6 +1215,7 @@ class Database:
         source = "photos p"
         extra = ""
         if grouped or stack_id or stacks_only:
+            members = "JOIN" if (stacks_only or stack_id) else "LEFT JOIN"
             source = f"""(
                 SELECT p.id, p.effective_at, m.stack_id, m.kind AS stack_kind,
                        m.reason AS stack_reason,
@@ -1223,7 +1224,7 @@ class Database:
                        ROW_NUMBER() OVER (w ORDER BY (p.id IS s.cover) DESC,
                                           m.score DESC, p.id) AS position
                 FROM photos p
-                LEFT JOIN stack_members m ON m.photo_id=p.id AND m.digest=p.sha256
+                {members} stack_members m ON m.photo_id=p.id AND m.digest=p.sha256
                 LEFT JOIN stack_preferences s ON s.stack_id=m.stack_id
                 WHERE {where_sql}
                 WINDOW w AS (PARTITION BY COALESCE(m.stack_id,p.id))
@@ -1234,13 +1235,23 @@ class Database:
             extra = ", stack_id, stack_kind, stack_reason, stack_size, expanded"
             if stack_id:
                 order_sql = "position"
-        total = conn.execute(f"SELECT COUNT(*) FROM {source} WHERE {where_sql}", params).fetchone()[0]
+        # Rank once for both the page and total. Keep the index-only count for flat views.
+        count_column = ", COUNT(*) OVER () AS page_total" if extra else ""
         rows = conn.execute(f"""
             SELECT p.id, p.folder_id, p.file_name, p.width, p.height, p.taken_at,
                    p.effective_at, p.gps_lat, p.gps_lon, p.trip_cluster_id,
-                   p.scene_cluster_id, p.scene_category {extra}
+                   p.scene_cluster_id, p.scene_category {extra} {count_column}
             FROM {source} WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?
         """, [*params, limit, offset]).fetchall()
+        if extra and rows:
+            total = rows[0]["page_total"]
+            items = [dict(r) for r in rows]
+            for item in items:
+                del item["page_total"]
+            return items, total
+        if not rows and offset == 0 and limit > 0:
+            return [], 0
+        total = conn.execute(f"SELECT COUNT(*) FROM {source} WHERE {where_sql}", params).fetchone()[0]
         return [dict(r) for r in rows], total
 
     def get_photo_detail(self, photo_id: int) -> Optional[Dict[str, Any]]:

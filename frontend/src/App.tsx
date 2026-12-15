@@ -5,6 +5,7 @@ import {
   deleteFolder,
   fetchCategories,
   fetchFolders,
+  fetchHealth,
   fetchPeople,
   fetchStats,
   fetchTrips,
@@ -44,7 +45,20 @@ interface LightboxState {
 }
 
 export function App() {
-  const { baseUrl, health, isReady, attempts, setHealth } = useBackendStatus();
+  const { baseUrl, health, isReady, attempts, setHealth, phase, error, timedOut } = useBackendStatus();
+  useEffect(() => {
+    if (!baseUrl || !health?.hardware_pending) return;
+    let active = true;
+    const timer = window.setInterval(async () => {
+      try {
+        const result = await fetchHealth(baseUrl);
+        if (active && !result.hardware_pending) setHealth(result);
+      } catch {
+        // Leave the gallery usable while the local hardware probe initializes.
+      }
+    }, 1500);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [baseUrl, health?.hardware_pending, setHealth]);
 
   const [activeTab, setActiveTab] = useState<NavTab>("photos");
   const [filter, setFilter] = useState<PhotoFilter>({});
@@ -221,7 +235,7 @@ export function App() {
   );
 
   if (!isReady || !baseUrl) {
-    return <SplashScreen attempts={attempts} baseUrl={baseUrl} />;
+    return <SplashScreen attempts={attempts} baseUrl={baseUrl} phase={phase} error={error} timedOut={timedOut} />;
   }
 
   const hasSubFilter =

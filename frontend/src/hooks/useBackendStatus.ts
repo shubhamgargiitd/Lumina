@@ -1,52 +1,125 @@
-import { useEffect, useState } from "react";
-import { fetchHealth, resolveBackendUrl } from "../api/client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { resolveBackendUrl } from "../api/client";
 import type { HealthResponse } from "../api/types";
+import {
+  createBackendStatusPoller,
+  type BackendStartupPhase,
+  type BackendStatusPoller,
+  type HealthPollSnapshot,
+} from "./backendStatusPoller";
 
-interface BackendStatus {
+export const RETRY_BACKEND_EVENT = "lumina:retry-backend";
+
+export interface BackendStatus {
   baseUrl: string | null;
   health: HealthResponse | null;
   isReady: boolean;
   attempts: number;
   setHealth: (health: HealthResponse) => void;
+  phase: BackendStartupPhase;
+  error: string | null;
+  timedOut: boolean;
+  retry: () => void;
+}
+
+const INITIAL_SNAPSHOT: HealthPollSnapshot = {
+  baseUrl: null,
+  health: null,
+  isReady: false,
+  attempts: 0,
+  phase: "resolving",
+  error: null,
+  timedOut: false,
+};
+
+async function fetchHealthWithSignal(
+  baseUrl: string,
+  signal: AbortSignal
+): Promise<HealthResponse> {
+  const res = await fetch(`${baseUrl}/health`, {
+    signal,
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    let message = text || `Health check failed (HTTP ${res.status})`;
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as { detail?: string | { message?: string } };
+        if (typeof parsed.detail === "string") {
+          message = parsed.detail;
+        } else if (parsed.detail && typeof parsed.detail.message === "string") {
+          message = parsed.detail.message;
+        }
+      } catch {
+        // Keep raw message when response is not JSON
+      }
+    }
+    throw new Error(message);
+  }
+  return (await res.json()) as HealthResponse;
 }
 
 export function useBackendStatus(): BackendStatus {
-  const [baseUrl, setBaseUrl] = useState<string | null>(null);
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [isReady, setIsReady] = useState(false);
-  const [attempts, setAttempts] = useState(0);
+  const [snapshot, setSnapshot] = useState<HealthPollSnapshot>(INITIAL_SNAPSHOT);
+  const pollerRef = useRef<BackendStatusPoller | null>(null);
+
+  const setHealth = useCallback((health: HealthResponse) => {
+    setSnapshot((prev) => ({ ...prev, health }));
+  }, []);
+
+  const retry = useCallback(() => {
+    pollerRef.current?.retryNow();
+  }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    let timer: number | undefined;
+    let active = true;
+    const poller = createBackendStatusPoller({
+      resolveUrl: () => resolveBackendUrl(),
+      checkHealth: fetchHealthWithSignal,
+      onUpdate: (next) => {
+        if (active) setSnapshot(next);
+      },
+    });
+    pollerRef.current = poller;
+    poller.start();
 
-    async function poll() {
-      try {
-        const url = await resolveBackendUrl();
-        if (cancelled) return;
-        setBaseUrl(url);
-        const h = await fetchHealth(url);
-        if (cancelled) return;
-        if (h.status === "ok" && h.db_ready) {
-          setHealth(h);
-          setIsReady(true);
-          return;
-        }
-      } catch {
-        // Keep polling while Python server starts up
-      }
-      if (!cancelled) {
-        setAttempts((n) => n + 1);
-        timer = window.setTimeout(poll, 350);
-      }
+    const handleNudge = () => {
+      poller.nudge();
+    };
+    const handleRetry = () => {
+      poller.retryNow();
+    };
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", handleNudge);
+      window.addEventListener("focus", handleNudge);
+      window.addEventListener(RETRY_BACKEND_EVENT, handleRetry);
     }
 
-    void poll();
     return () => {
-      cancelled = true;
-      if (timer !== undefined) window.clearTimeout(timer);
+      active = false;
+      poller.stop();
+      if (pollerRef.current === poller) {
+        pollerRef.current = null;
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", handleNudge);
+        window.removeEventListener("focus", handleNudge);
+        window.removeEventListener(RETRY_BACKEND_EVENT, handleRetry);
+      }
     };
   }, []);
 
-  return { baseUrl, health, isReady, attempts, setHealth };
+  return {
+    baseUrl: snapshot.baseUrl,
+    health: snapshot.health,
+    isReady: snapshot.isReady,
+    attempts: snapshot.attempts,
+    setHealth,
+    phase: snapshot.phase,
+    error: snapshot.error,
+    timedOut: snapshot.timedOut,
+    retry,
+  };
 }

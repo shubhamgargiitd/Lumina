@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 _DLL_DIRS_REGISTERED = False
 _DLL_HANDLES = []
+_DLL_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -26,6 +28,12 @@ class HardwareStatus:
 
 
 def prepare_onnx_runtime() -> None:
+    # Desktop hardware probing can overlap a resumed indexing job.
+    with _DLL_LOCK:
+        _prepare_onnx_runtime()
+
+
+def _prepare_onnx_runtime() -> None:
     """Import torch and register CUDA/cuDNN DLL directories before ONNX Runtime sessions."""
     global _DLL_DIRS_REGISTERED
     if _DLL_DIRS_REGISTERED:

@@ -46,6 +46,8 @@ function fixtures() {
     } else if (p.startsWith("/api/photos/")) {
       const id=Number(p.split("/").pop());
       data={...photos[id-1],file_size:200,exif:{iso:100},categories:[],faces:[face]};
+    } else if (p === "/api/backups") {
+      data={count:1,latest:"example.sqlite",latest_ms:1760000000000,warning:null};
     } else if (p === "/api/settings") {
       if (method === "PATCH") settings=JSON.parse(init.body);
       data=settings;
@@ -179,6 +181,8 @@ async function check() {
   await click("Retry");
   await until(()=>row(),"search retry");
   await click("Settings & Hardware");
+  await click("Back up now");
+  await until(()=>text().includes("Catalog backup verified."),"backup");
   await until(()=>text().includes("Persistent Derived Caches"),"cache panel");
   await click("Rebuild Caches");
   await until(()=>w.audit.calls.includes("POST /api/cache/rebuild"),"rebuild caches");

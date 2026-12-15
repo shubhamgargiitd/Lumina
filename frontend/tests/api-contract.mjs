@@ -73,6 +73,7 @@ globalThis.fetch = async (url, init) => {
   return Response.json({items:[]});
 };
 const cases = {
+  fetchBackups:[],createBackup:[],
   fetchHealth:[],fetchStats:[],fetchFolders:[],addFolder:["synthetic",false],rescanFolder:[1],deleteFolder:[1],
   fetchPhotos:[{offset:0,limit:120,search:"sky",filter,sort:"date_desc",grouped:true,stackId:"123"}],fetchPhotoDetail:[1],
   editStack:["123",{cover:2}],

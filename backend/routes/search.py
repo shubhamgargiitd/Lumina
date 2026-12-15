@@ -5,7 +5,6 @@ from typing import Optional
 from fastapi import APIRouter, Query, Request
 
 from backend.pipelines.dedup import find_duplicate_groups
-from backend.pipelines.search import search_photos
 
 router = APIRouter()
 
@@ -25,6 +24,8 @@ def search_endpoint(
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=60, ge=1, le=200),
 ):
+    from backend.pipelines.search import search_photos
+
     model_cache = getattr(request.app.state, "clip_model_cache", None)
     if model_cache is None:
         model_cache = {}

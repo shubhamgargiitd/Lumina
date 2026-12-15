@@ -20,11 +20,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend.config import AppConfig
 from backend.db import Database
-from backend.hardware import probe_hardware
+from backend.hardware import HardwareStatus, probe_hardware
 from backend.routes.people import router as people_router
 from backend.routes.search import router as search_router
 from backend.routes.stacks import router as stacks_router
 from backend.services.cache_store import PersistentCacheStore
+from backend.services import catalog_backup
 from backend.models import (
     CategoriesResponse,
     CategoryScoreOut,
@@ -102,16 +103,48 @@ def create_app(
     data_dir: Path,
     shutdown_cb: Optional[Callable[[], None]] = None,
     config_path: Optional[Path] = None,
+    defer_probe: bool = False,
 ) -> FastAPI:
     data_dir = Path(data_dir).resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = config_path or (data_dir / "config.yaml")
-    db = Database(data_dir / "gallery.db")
+    catalog = data_dir / "gallery.db"
+    backup_warning = None
+
+    def save_snapshot(kind: str):
+        nonlocal backup_warning
+        try:
+            path = catalog_backup.create(data_dir, kind)
+            backup_warning = None
+            logger.info("Verified catalog snapshot", extra={"catalog_event": "backup"})
+            return path
+        except Exception:
+            backup_warning = "Backup failed. Check free space and catalog permissions."
+            logger.exception("Catalog backup failed", extra={"catalog_event": "backup_failed"})
+            return None
+
+    # Database.__init__ runs migrations, so protect the previous schema first.
+    if catalog.is_file() and catalog.stat().st_size:
+        save_snapshot("auto")
+    db = Database(catalog)
     broadcaster = ProgressBroadcaster()
     worker = BackgroundWorker(db, data_dir, config, broadcaster)
-    hw_status = probe_hardware(prefer_gpu=config.hardware.prefer_gpu)
+    pending = HardwareStatus(False, "Detecting hardware", "Pending", [])
+    hw_status = pending if defer_probe else probe_hardware(prefer_gpu=config.hardware.prefer_gpu)
     settings_lock = threading.Lock()
     stopping = asyncio.Event()
+
+    def detect_hardware():
+        nonlocal hw_status
+        try:
+            detected = probe_hardware(prefer_gpu=config.hardware.prefer_gpu)
+        except Exception:
+            logger.exception("Hardware detection failed")
+            detected = HardwareStatus(False, None, "CPUExecutionProvider", [], "Hardware probe failed")
+        with settings_lock:
+            if hw_status is pending:
+                app.state.hardware = detected.to_dict()
+                hw_status = detected
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -123,12 +156,23 @@ def create_app(
         app.state.suggestion_cache = SuggestionCache()
         app.state.config = config
         app.state.hardware = hw_status.to_dict()
+        if hw_status is pending:
+            threading.Thread(target=detect_hardware, name="hardware-probe", daemon=True).start()
+        async def daily():
+            while True:
+                await asyncio.sleep(86400)
+                await asyncio.to_thread(save_snapshot, "auto")
+
         worker.start()
+        timer = asyncio.create_task(daily())
         try:
             yield
         finally:
+            timer.cancel()
+            await asyncio.gather(timer, return_exceptions=True)
             if worker.stop():
                 db.close()
+                await asyncio.to_thread(save_snapshot, "auto")
 
     app = FastAPI(
         title="Local Photo Gallery API",
@@ -151,12 +195,32 @@ def create_app(
             return JSONResponse({"detail": "Untrusted origin"}, status_code=403)
         return await call_next(request)
 
+    @app.get("/api/backups")
+    def backup_status():
+        try:
+            copies = catalog_backup.snapshots(data_dir)
+        except (OSError, ValueError):
+            raise HTTPException(503, "Cannot read catalog backups")
+        return {
+            "count": len(copies),
+            "latest": copies[0].name if copies else None,
+            "latest_ms": int(copies[0].stat().st_mtime * 1000) if copies else None,
+            "warning": backup_warning,
+        }
+
+    @app.post("/api/backups")
+    def backup_now():
+        if save_snapshot("manual") is None:
+            raise HTTPException(503, backup_warning)
+        return backup_status()
+
     @app.get("/health")
     def health() -> Dict[str, Any]:
         return {
             "status": "ok",
             "version": "0.1.0",
             "db_ready": True,
+            "hardware_pending": hw_status is pending,
             "gpu_available": hw_status.cuda_available and config.hardware.prefer_gpu,
             "device_name": hw_status.device_name or "CPU",
             "active_job": worker.active_job_id,

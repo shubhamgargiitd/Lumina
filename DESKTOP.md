@@ -1,8 +1,8 @@
 # Lumina for this Windows workspace
 
-Open **Lumina-V2.5.exe** (or **Lumina-V2.exe** / **Lumina.exe** for prior workspace releases) in the project root. It starts the local backend on a private loopback port and opens the embedded gallery. There is no separate browser or terminal step. Keep the project in its build location with its Python environment, local weights and data folder.
+Open **Lumina-V2.6.exe** (or **Lumina-V2.5.exe** / **Lumina-V2.exe** / **Lumina.exe** for prior workspace releases) in the project root. It starts the local backend on a private loopback port and opens the embedded gallery. There is no separate browser or terminal step. Keep the project in its build location with its Python environment, local weights and data folder.
 
-## Try V2.5 on a separate catalog
+## Try V2.6 on a separate catalog
 
 Close any running Lumina windows. In PowerShell at the project root, run the following to start with a fresh catalog and isolated WebView settings. Add a small test folder in that window. The test catalog stays on disk in the printed location.
 
@@ -12,7 +12,7 @@ Close any running Lumina windows. In PowerShell at the project root, run the fol
     New-Item -ItemType Directory -Path $testRoot | Out-Null
     Write-Output $testRoot
     $start = [System.Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = (Resolve-Path .\Lumina-V2.5.exe).Path
+    $start.FileName = (Resolve-Path .\Lumina-V2.6.exe).Path
     $start.UseShellExecute = $false
     $start.EnvironmentVariables.Remove("GALLERY_DEV_BACKEND_URL")
     $start.EnvironmentVariables["GALLERY_DATA_DIR"] = Join-Path $testRoot "catalog"
@@ -55,6 +55,36 @@ The app processes still images. The first analysis can take many minutes. The en
 
 Derived features (`cache.db` next to `gallery.db`) store SHA-256 content-addressed DINOv2/SigLIP/pHash features, content-only pair geometry, face detections/embeddings/eye state, and OpenCLIP scene/prompt embeddings without pickle. Unchanged rescans, exact binary copies, renames, single-photo edits, and removals reuse prior results across restarts. Temporarily disconnected folders mark `offline` without deleting indexed photos or manual stack/people decisions. Use **Settings & Hardware -> Rebuild Caches** to clear derived caches while preserving manual edits. If `cache.db` becomes corrupted, Lumina quarantines and recreates it automatically without modifying `gallery.db`.
 
+## Recovering from an interruption
+
+Reopen Lumina with the same catalog to resume queued or interrupted scans. Lumina checkpoints completed folders and pipeline stages. A partly processed folder or stage can run again. A normal shutdown may wait for the current folder. Failed or cancelled scans require a new rescan. Use **Retry now** on the startup screen to repeat a health check. Local diagnostic events rotate in the catalog directory.
+
+## Catalog backups
+
+Use **Settings & Hardware -> Catalog backups -> Back up now**. Lumina also attempts a snapshot before opening an existing catalog for migration, every 24 hours while running and after a clean worker shutdown. Check Settings for failures. Seven automatic snapshots are retained. Manual and baseline snapshots stay until you remove them.
+
+The snapshots contain private catalog metadata, face embeddings and manual corrections. They exclude original files, settings, thumbnails, models and derived cache files. Keep a separate protected copy of your originals and backups on another drive for disk failure.
+
+Close Lumina before recovery. This PowerShell example verifies the latest snapshot and creates a separate directory. Choose an earlier snapshot when the latest one already contains an unwanted edit.
+
+```powershell
+$copy = Get-ChildItem -LiteralPath .\data\desktop\backups -Filter '*.sqlite' |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (!$copy) { throw "No catalog backup found" }
+$recovered = Join-Path (Resolve-Path .\data).Path ("recovered-" + [guid]::NewGuid())
+& .\backend\.venv\Scripts\python.exe -m backend.services.catalog_backup restore $copy.FullName $recovered
+if ($LASTEXITCODE -ne 0) { throw "Restore failed" }
+$start = [System.Diagnostics.ProcessStartInfo]::new()
+$start.FileName = (Resolve-Path .\Lumina-V2.6.exe).Path
+$start.UseShellExecute = $false
+$start.EnvironmentVariables.Remove("GALLERY_DEV_BACKEND_URL")
+$start.EnvironmentVariables["GALLERY_DATA_DIR"] = $recovered
+$start.EnvironmentVariables["WEBVIEW2_USER_DATA_FOLDER"] = Join-Path $recovered "webview"
+[System.Diagnostics.Process]::Start($start) | Out-Null
+```
+
+Only the restored copy has pending scans cancelled. It still references the original photo folders. Preview files may need regeneration. A normal double-click continues to use the original desktop catalog.
+
 ## Rebuild
 
-Run `powershell -ExecutionPolicy Bypass -File scripts/build_desktop.ps1 -OutputName Lumina-V2.5.exe` (or `-OutputName Lumina-V2.exe` / `npm run build:desktop` with Lumina closed to update `Lumina.exe`). The script uses the existing local Python environment, DINOv2 and SigLIP weights in `data/grouping/weights`, gallery models in `data/models`, and Rust target under `src-tauri/target`. It embeds the React bundle and binds the executable to this checkout. Rebuild if the checkout moves. Old installers do not contain this version.
+Run `powershell -ExecutionPolicy Bypass -File scripts/build_desktop.ps1 -OutputName Lumina-V2.6.exe` (or `-OutputName Lumina-V2.exe` / `npm run build:desktop` with Lumina closed to update `Lumina.exe`). The script uses the existing local Python environment, DINOv2 and SigLIP weights in `data/grouping/weights`, gallery models in `data/models`, and Rust target under `src-tauri/target`. It embeds the React bundle and binds the executable to this checkout. Rebuild if the checkout moves. Old installers do not contain this version.

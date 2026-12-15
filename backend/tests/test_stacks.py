@@ -35,6 +35,8 @@ def test_gallery_stacks(tmp_path: Path, monkeypatch):
         rebuild(db, data, False, print)
         assert photos()["total"] == 4
         assert photos(grouped=True, limit=1, offset=1)["total"] == 2
+        assert photos(grouped=True, limit=1, offset=2)["total"] == 2
+        assert photos(grouped=True, limit=1, offset=2)["items"] == []
         assert photos(stacks_only=True)["total"] == 1
         stack = next(p for p in photos(grouped=True)["items"] if p["stack_size"] == 3)
         key = stack["stack_id"]

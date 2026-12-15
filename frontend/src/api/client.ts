@@ -63,6 +63,21 @@ export async function resolveBackendUrl(): Promise<string> {
   return (envUrl || "http://127.0.0.1:8765").replace(/\/+$/, "");
 }
 
+export interface BackupStatus {
+  count: number;
+  latest: string | null;
+  latest_ms: number | null;
+  warning: string | null;
+}
+
+export function fetchBackups(baseUrl: string) {
+  return apiJson<BackupStatus>(baseUrl, "/api/backups");
+}
+
+export function createBackup(baseUrl: string) {
+  return apiJson<BackupStatus>(baseUrl, "/api/backups", { method: "POST" });
+}
+
 export async function pickFolderNative(): Promise<string | null> {
   if (isTauriRuntime()) {
     const selected = await openDialog({

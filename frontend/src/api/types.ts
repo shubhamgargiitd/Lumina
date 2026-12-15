@@ -7,6 +7,7 @@ export interface HardwareInfo {
 }
 
 export interface HealthResponse {
+  hardware_pending?: boolean;
   status: string;
   version: string;
   db_ready: boolean;

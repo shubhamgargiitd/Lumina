@@ -13,6 +13,7 @@ from typing import Optional
 import uvicorn
 
 from backend.api import create_app
+from backend.services.diagnostics import install
 from backend.config import (
     load_config,
     resolve_default_config_path,
@@ -79,6 +80,23 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     data_dir = args.data_dir or resolve_default_data_dir()
+    handler = None
+    try:
+        handler = install(data_dir)
+    except OSError:
+        logger.warning("Local diagnostics unavailable")
+    try:
+        _serve(args, data_dir)
+    except Exception:
+        logger.exception("Server failed", extra={"catalog_event": "startup_failed"})
+        raise
+    finally:
+        if handler:
+            logging.getLogger("backend").removeHandler(handler)
+            handler.close()
+
+
+def _serve(args: argparse.Namespace, data_dir: Path) -> None:
     cfg_path = args.config or data_dir / "config.yaml"
     config = load_config(cfg_path if args.config or cfg_path.exists() else resolve_default_config_path())
     host = args.host or config.server.host
@@ -91,7 +109,8 @@ def main() -> None:
         if srv is not None:
             srv.should_exit = True
 
-    app = create_app(config=config, data_dir=data_dir, shutdown_cb=trigger_shutdown, config_path=cfg_path)
+    app = create_app(config=config, data_dir=data_dir, shutdown_cb=trigger_shutdown,
+                     config_path=cfg_path, defer_probe=bool(args.parent_pid))
     uv_config = uvicorn.Config(
         app,
         host=host,
@@ -111,11 +130,13 @@ def main() -> None:
     async def _startup_and_announce(sockets=None):
         await orig_startup(sockets=sockets)
         if server.started:
+            logger.info("Gallery ready", extra={"catalog_event": "ready"})
             bound_port = server.servers[0].sockets[0].getsockname()[1]
             print(f"READY http://{host}:{bound_port}", flush=True)
 
     server.startup = _startup_and_announce  # type: ignore[method-assign]
     server.run()
+    logger.info("Gallery stopped", extra={"catalog_event": "shutdown"})
 
 
 if __name__ == "__main__":
