@@ -1,214 +1,131 @@
+import { useState } from "react";
 import {
-  Copy,
-  Cpu,
-  FolderPlus,
-  Images,
-  Layers,
-  MapPin,
-  RefreshCw,
-  Settings,
-  Trash2,
-  Users,
+  Album as AlbumIcon, Aperture, ChevronDown, Copy, Cpu, Folder, FolderPlus, Heart,
+  Images, Layers, MapPin, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Settings, Trash2, Users,
 } from "lucide-react";
-import type {
-  FolderItem,
-  HealthResponse,
-  NavTab,
-  StatsResponse,
-} from "../api/types";
+import type { Album, FolderItem, HealthResponse, Library, NavTab, PhotoFilter, StatsResponse } from "../api/types";
+import { AlbumCover } from "./LibraryDialogs";
+import { folderName } from "./libraryUtils";
 
 interface SidebarProps {
+  baseUrl: string;
   activeTab: NavTab;
-  onSelectTab: (tab: NavTab) => void;
+  scope: PhotoFilter;
+  onSelectTab: (tab: NavTab, scope?: PhotoFilter) => void;
   stats: StatsResponse | null;
   health: HealthResponse | null;
+  library: Library;
   folders: FolderItem[];
   onAddFolder: () => void;
   onRescanFolder: (folderId: number) => void;
-  onDeleteFolder: (folderId: number) => void;
-  onSelectFolder: (folder: FolderItem) => void;
-  activeFolderId?: number;
+  onDeleteFolder: (folder: FolderItem) => void;
+  onCreateAlbum: () => void;
+  onSelectAlbum: (album: Album) => void;
   onOpenSettings: () => void;
 }
 
 export function Sidebar({
-  activeTab,
-  onSelectTab,
-  stats,
-  health,
-  folders,
-  onAddFolder,
-  onRescanFolder,
-  onDeleteFolder,
-  onSelectFolder,
-  activeFolderId,
-  onOpenSettings,
+  baseUrl, activeTab, scope, onSelectTab, stats, health, library, folders,
+  onAddFolder, onRescanFolder, onDeleteFolder, onCreateAlbum, onSelectAlbum, onOpenSettings,
 }: SidebarProps) {
-  const navItems: {
-    id: NavTab;
-    label: string;
-    icon: typeof Images;
-    count?: number;
-  }[] = [
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem("lumina.sidebar") === "collapsed");
+  const [albumsOpen, setAlbumsOpen] = useState(true);
+  const [foldersOpen, setFoldersOpen] = useState(true);
+  const navItems: { id: NavTab | "favorites"; label: string; icon: typeof Images; count?: number }[] = [
     { id: "photos", label: "All Photos", icon: Images, count: stats?.total_photos },
+    { id: "favorites", label: "Favorites", icon: Heart, count: library.favorite_count },
     { id: "people", label: "People", icon: Users, count: stats?.total_people },
     { id: "trips", label: "Trips", icon: MapPin, count: stats?.total_trips },
-    {
-      id: "categories",
-      label: "Categories",
-      icon: Layers,
-      count:
-        stats != null ? stats.total_categories + stats.total_themes : undefined,
-    },
+    { id: "categories", label: "Categories", icon: Layers },
     { id: "duplicates", label: "Duplicates", icon: Copy },
   ];
+  const current = activeTab !== "photos" ? activeTab : scope.favorite ? "favorites"
+    : scope.person_id ? "people" : scope.trip_id ? "trips" : scope.category || scope.scene_cluster_id ? "categories"
+    : scope.folder_id || scope.album_id ? null : "photos";
 
-  return (
-    <aside className="flex h-full w-64 shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-900/60 select-none">
-      <div className="flex items-center justify-between px-4 pt-5 pb-4">
-        <div>
-          <h1 className="text-base font-semibold tracking-tight text-white">
-            Lumina Gallery
-          </h1>
-          <p className="text-[11px] text-zinc-500">Offline AI Library</p>
-        </div>
-        {health && (
-          <span
-            title={health.device_name}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-medium ${
-              health.gpu_available
-                ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30"
-                : "bg-zinc-800 text-zinc-400"
-            }`}
-          >
-            <Cpu className="h-3 w-3" />
-            {health.gpu_available ? "GPU" : "CPU"}
-          </span>
-        )}
-      </div>
+  function toggleSidebar() {
+    localStorage.setItem("lumina.sidebar", collapsed ? "expanded" : "collapsed");
+    setCollapsed(v => !v);
+  }
 
-      <div className="px-3 pb-3">
-        <button
-          type="button"
-          onClick={onAddFolder}
-          className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-3 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-500 active:scale-[0.99] cursor-pointer"
-        >
-          <FolderPlus className="h-4 w-4" />
-          Add Folder
-        </button>
-      </div>
-
-      <nav className="space-y-1 px-3">
-        {navItems.map((item) => {
-          const Icon = item.icon;
-          const isActive = activeTab === item.id && activeFolderId == null;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onSelectTab(item.id)}
-              className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition cursor-pointer ${
-                isActive
-                  ? "bg-indigo-500/15 text-indigo-300 ring-1 ring-indigo-500/30"
-                  : "text-zinc-400 hover:bg-zinc-800/70 hover:text-zinc-100"
-              }`}
-            >
-              <span className="flex items-center gap-2.5">
-                <Icon className="h-4 w-4" />
-                {item.label}
-              </span>
-              {item.count !== undefined && (
-                <span className="rounded-md bg-zinc-800/80 px-1.5 py-0.5 text-[11px] tabular-nums text-zinc-400">
-                  {item.count}
-                </span>
-              )}
-            </button>
-          );
-        })}
+  return <aside className={`library-rail${collapsed ? " collapsed" : ""}`} aria-label="Library navigation">
+    <div className="rail-brand">
+      {!collapsed && <><span className="brand-symbol"><Aperture size={22} strokeWidth={1.85}/></span>
+        <span className="mr-auto">Lumina</span></>}
+      <button type="button" className="icon-btn" title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+        onClick={toggleSidebar}>{collapsed ? <PanelLeftOpen size={17}/> : <PanelLeftClose size={17}/>}</button>
+    </div>
+    <div className="px-3.5 pb-2">
+      <button className="primary-btn w-full" type="button" onClick={onAddFolder} title="Add Folder">
+        <FolderPlus size={17}/>{!collapsed && "Add Folder"}
+      </button>
+    </div>
+    <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 pb-4">
+      {!collapsed && <div className="rail-section">Library</div>}
+      <nav aria-label="Library" className="space-y-0.5">
+        {navItems.map(({ id, label, icon: Icon, count }) => (
+          <button type="button" key={id} title={label} className="nav-item"
+            aria-current={current === id ? "page" : undefined}
+            onClick={() => id === "favorites" ? onSelectTab("photos", { favorite: true }) : onSelectTab(id)}>
+            <Icon size={17} strokeWidth={1.8}/>
+            {!collapsed && <><span>{label}</span>{count != null && <small>{count.toLocaleString()}</small>}</>}
+          </button>
+        ))}
       </nav>
-
-      <div className="mt-6 flex min-h-0 flex-1 flex-col border-t border-zinc-800/70 px-3 pt-4">
-        <div className="mb-2 flex items-center justify-between px-1">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-            Folders ({folders.length})
-          </span>
-        </div>
-
-        <div className="flex-1 space-y-1 overflow-y-auto pb-4">
-          {folders.length === 0 ? (
-            <p className="px-2 py-3 text-xs text-zinc-500">
-              No folders indexed yet. Click Add Folder to begin.
-            </p>
-          ) : (
-            folders.map((folder) => {
-              const parts = folder.path.split(/[\\/]/).filter(Boolean);
-              const shortName = parts[parts.length - 1] || folder.path;
-              const isSelected = activeFolderId === folder.id;
-              return (
-                <div
-                  key={folder.id}
-                  className={`group flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition ${
-                    isSelected
-                      ? "bg-zinc-800 text-white"
-                      : "text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => onSelectFolder(folder)}
-                    title={folder.path}
-                    className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
-                  >
-                    <span
-                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                        folder.status === "scanning"
-                          ? "animate-pulse bg-amber-400"
-                          : folder.status === "error"
-                          ? "bg-rose-500"
-                          : "bg-emerald-500/80"
-                      }`}
-                    />
-                    <span className="truncate font-medium">{shortName}</span>
-                    <span className="shrink-0 text-[10px] text-zinc-500 tabular-nums">
-                      {folder.photo_count}
-                    </span>
-                  </button>
-
-                  <div className="ml-1 flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
-                    <button
-                      type="button"
-                      title="Rescan folder"
-                      onClick={() => onRescanFolder(folder.id)}
-                      className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-100 cursor-pointer"
-                    >
-                      <RefreshCw className="h-3 w-3" />
-                    </button>
-                    <button
-                      type="button"
-                      title="Remove folder from library"
-                      onClick={() => onDeleteFolder(folder.id)}
-                      className="rounded p-1 text-zinc-400 hover:bg-rose-500/20 hover:text-rose-300 cursor-pointer"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
-                  </div>
-                </div>
-              );
-            })
-          )}
-        </div>
-      </div>
-
-      <div className="border-t border-zinc-800/80 p-3">
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-zinc-400 transition hover:bg-zinc-900 hover:text-zinc-100 cursor-pointer"
-        >
-          <Settings className="h-4 w-4" />
-          Settings & Hardware
+      <div className="rail-section">
+        {!collapsed && <button type="button" aria-expanded={albumsOpen} onClick={() => setAlbumsOpen(v => !v)}>
+          Albums <ChevronDown size={13} className={albumsOpen ? "" : "-rotate-90"}/>
+        </button>}
+        <button type="button" title="New album" aria-label="New album" className="icon-btn" onClick={onCreateAlbum}>
+          {collapsed ? <AlbumIcon size={17}/> : <Plus size={16}/>}
         </button>
       </div>
-    </aside>
-  );
+      {(albumsOpen || collapsed) && <div className="space-y-0.5">
+        {!library.albums.length && !collapsed &&
+          <button type="button" className="nav-item muted" onClick={onCreateAlbum}><AlbumIcon size={17}/>Create album</button>}
+        {library.albums.map(a => <button key={a.id} type="button" className="nav-item"
+          aria-current={scope.album_id === a.id ? "page" : undefined} title={a.name} onClick={() => onSelectAlbum(a)}>
+          <AlbumCover album={a} baseUrl={baseUrl}/>
+          {!collapsed && <><span className="truncate">{a.name}</span><small>{a.photo_count.toLocaleString()}</small></>}
+        </button>)}
+      </div>}
+      {!collapsed && <>
+        <div className="rail-section">
+          <button type="button" aria-expanded={foldersOpen} onClick={() => setFoldersOpen(v => !v)}>
+            Folders <ChevronDown size={13} className={foldersOpen ? "" : "-rotate-90"}/>
+          </button>
+          <button type="button" title="Add another folder" className="icon-btn" onClick={onAddFolder}><Plus size={16}/></button>
+        </div>
+        {foldersOpen && <div className="space-y-0.5">
+          {!folders.length && <p className="px-3 py-1 text-xs leading-5 text-zinc-500">No folders added yet</p>}
+          {folders.map(folder => (
+            <div key={folder.id} className="rail-folder group" data-active={scope.folder_id === folder.id}>
+              <button type="button" className="nav-item" aria-current={scope.folder_id === folder.id ? "page" : undefined}
+                title={`${folder.path} · ${folder.status}`}
+                onClick={() => onSelectTab("photos", { folder_id: folder.id, label: folderName(folder.path) })}>
+                <Folder size={17} className={["offline", "error"].includes(folder.status) ? "text-amber-300" :
+                  folder.status === "scanning" ? "animate-pulse text-indigo-300" : ""}/>
+                <span className="truncate">{folderName(folder.path)}</span>
+                <small>{folder.status === "offline" ? "Offline" : folder.photo_count.toLocaleString()}</small>
+              </button>
+              <div className="folder-actions">
+                <button type="button" className="icon-btn" title="Rescan folder" onClick={() => onRescanFolder(folder.id)}><RefreshCw size={14}/></button>
+                <button type="button" className="icon-btn destructive" title="Remove folder from library" onClick={() => onDeleteFolder(folder)}><Trash2 size={14}/></button>
+              </div>
+            </div>
+          ))}
+        </div>}
+      </>}
+    </div>
+    <div className="border-t border-white/[.07] p-3">
+      <button className="nav-item" type="button" title="Settings & Hardware" onClick={onOpenSettings}>
+        <Settings size={17}/>{!collapsed && <>
+          <span>Settings &amp; Hardware</span>
+          {health && <small title={health.device_name} className="hardware"><Cpu size={12}/>
+            {health.hardware_pending ? "…" : health.gpu_available ? "GPU" : "CPU"}
+          </small>}
+        </>}
+      </button>
+    </div>
+  </aside>;
 }

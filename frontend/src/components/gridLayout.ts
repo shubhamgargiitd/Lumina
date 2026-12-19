@@ -1,10 +1,12 @@
-const GAP = 12;
-const HORIZONTAL_PADDING = 48;
-const TARGET_TILE = 220;
+import type { Density } from "../api/types";
 
-export function gridLayout(width: number) {
+const GAP = 8;
+const HORIZONTAL_PADDING = 48;
+const targetSizes = { compact: 144, comfortable: 202, large: 290 };
+
+export function gridLayout(width: number, density: Density = "comfortable") {
   const available = Math.max(1, width - HORIZONTAL_PADDING);
-  const columns = Math.max(1, Math.floor((available + GAP) / (TARGET_TILE + GAP)));
+  const columns = Math.max(1, Math.floor((available + GAP) / (targetSizes[density] + GAP)));
   return { columns, tileSize: (available - (columns - 1) * GAP) / columns, gap: GAP };
 }
 

@@ -52,7 +52,7 @@ const packaged = process.argv.includes("--packaged");
 const schema = packaged ? JSON.parse(readFileSync(0, "utf8")) : developmentSchema();
 const client = packaged ? await offlineClient() : await developmentClient();
 const base = "http://localhost";
-const filter={folder_id:1,person_id:2,trip_id:3,category:"Nature",scene_cluster_id:4,date_from:"2025-01-01",date_to:"2026-01-01"};
+const filter={album_id:2,favorite:true,unfiled:false,has_gps:false,has_faces:true,orientation:'portrait',filename:'abc',camera:'Sony',folder_id:1,person_id:2,trip_id:3,category:"Nature",scene_cluster_id:4,date_from:"2025-01-01",date_to:"2026-01-01"};
 const calls = [];
 globalThis.fetch = async (url, init) => {
   const {pathname, searchParams}=new URL(url);
@@ -73,7 +73,8 @@ globalThis.fetch = async (url, init) => {
   return Response.json({items:[]});
 };
 const cases = {
-  fetchBackups:[],createBackup:[],
+  fetchBackups:[],createBackup:[],fetchLibrary:[],createAlbum:['Travel',[2]],renameAlbum:[1,'Trip'],
+  deleteAlbum:[1],changeAlbumPhotos:[1,[1,2],true],changeFavorites:[[2],false],
   fetchHealth:[],fetchStats:[],fetchFolders:[],addFolder:["synthetic",false],rescanFolder:[1],deleteFolder:[1],
   fetchPhotos:[{offset:0,limit:120,search:"sky",filter,sort:"date_desc",grouped:true,stackId:"123"}],fetchPhotoDetail:[1],
   editStack:["123",{cover:2}],
@@ -99,7 +100,7 @@ const cases = {
   deleteFaceRejection:[1,5],
   fetchSettings:[],updateSettings:[{scenes:{batch_size_gpu:12}}],triggerRecluster:[],
   fetchCacheStats:[],rebuildCaches:[true],
-  searchPhotos:[{q:"sky",filter,offset:0,limit:120}],fetchDuplicates:[.96,10]
+  searchPhotos:[{filter:{...filter,similar_to:1},offset:0,limit:120}],fetchDuplicates:[.96,10]
 };
 for(const [name,args] of Object.entries(cases)) await client[name](base,...args);
 assert.deepEqual(Object.keys(client).filter(k=>!["resolveBackendUrl","isTauriRuntime","pickFolderNative"].includes(k)).sort(),Object.keys(cases).sort());

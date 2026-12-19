@@ -22,6 +22,7 @@ function fixtures() {
     id: i+1, folder_id: 1, file_name: "sample-" + (i+1), width: 100, height: 100,
     effective_at: "2026-01-01", thumbnail_url: "/api/media/thumb/" + (i+1)
   }));
+  const albums=[];
   const people = [{id: 1, name: "Sam", face_count: 2, photo_count: 2}, {id: 2, name:"Alex", face_count:2, photo_count:2}];
   let canUndoMerge = false;
   let membershipVersion = 1;
@@ -35,14 +36,63 @@ function fixtures() {
     w.audit.calls.push(method+" "+p);
     let data;
     if (p === "/health") data = health;
-    else if (p === "/api/folders" || p === "/api/trips") data = {items:[]};
+    else if (p === "/api/library") data = {
+      favorite_count:photos.filter(a=>a.favorite).length,
+      albums:albums.map(a=>({id:a.id,name:a.name,photo_count:a.ids.size,cover_photo_id:[...a.ids][0]??null})),
+    };
+    else if (p === "/api/albums" && method === "POST") {
+      const {name,photo_ids}=JSON.parse(init.body);
+      const a={id:albums.length+1,name,ids:new Set(photo_ids)};
+      albums.push(a); data={album_id:a.id,changed_ids:photo_ids};
+    }
+    else if (p.startsWith("/api/albums/")) {
+      const id=Number(p.split("/")[3]), a=albums.find(x=>x.id===id);
+      if(method==="DELETE") { albums.splice(albums.indexOf(a),1); data={album_id:id}; }
+      else if(method==="PATCH") { a.name=JSON.parse(init.body).name; data={album_id:id}; }
+      else {
+        const {photo_ids,present}=JSON.parse(init.body);
+        const changed_ids=photo_ids.filter(i=>a.ids.has(i)!==present);
+        changed_ids.forEach(i=>present?a.ids.add(i):a.ids.delete(i)); data={changed_ids};
+      }
+    }
+    else if (p === "/api/favorites") {
+      const {photo_ids,present}=JSON.parse(init.body);
+      const changed_ids=photo_ids.filter(i=>!!photos[i-1].favorite!==present);
+      changed_ids.forEach(i=>photos[i-1].favorite=present); data={changed_ids};
+    }
+    else if (p === "/api/folders") data = {items:[{id:1,path:"C:/Samples/Weekend",status:"ready",photo_count:250}]};
+    else if (p === "/api/trips") data = {items:[]};
     else if (p === "/api/categories") data = {zero_shot:[],themes:[]};
     else if (p === "/api/stats") data = {total_photos:250,total_people:2,total_categories:0,total_themes:0};
     else if (p === "/api/people") data = {items:people,unassigned_faces:0,membership_version:membershipVersion,can_undo_merge:canUndoMerge,latest_merge:canUndoMerge?{merge_id:1,target_name:people[0].name,source_count:1,created_at:"2026-01-01"}:null,unresolved_decisions:0};
     else if (p === "/api/photos" || p === "/api/search") {
       if (w.audit.failNext) { w.audit.failNext=false; return new Response("Photo load failed",{status:503}); }
       const offset = Number(u.searchParams.get("offset")), limit=Number(u.searchParams.get("limit"));
-      data = {total:photos.length,offset,limit,items:photos.slice(offset,offset+limit)};
+      if (w.audit.catalogSize && !u.searchParams.has("stacks_only")) {
+        const total=w.audit.catalogSize;
+        const items=Array.from({length:Math.max(0,Math.min(limit,total-offset))},(_,i)=>({
+          ...photos[i%photos.length],id:offset+i+1,file_name:"large-"+(offset+i+1),
+        }));
+        return Response.json({total,offset,limit,items,stack_count:0});
+      }
+      let results = photos;
+      let stack_count=0;
+      if(w.audit.stacks && u.searchParams.has("grouped")) {
+        const stack=photos.slice(0,3).map(photo=>({...photo,stack_id:"example",stack_size:3,stack_kind:"exact"}));
+        if (u.searchParams.has("stack_id")) results=stack;
+        else {
+          results=u.searchParams.has("stacks_only") ? [stack[0]] : [stack[0],...photos.slice(3)];
+          stack_count=1;
+        }
+      } else if (u.searchParams.has("stacks_only")) results=[];
+      if (u.searchParams.has("favorite")) results=results.filter(a=>a.favorite);
+      if (u.searchParams.has("album_id")) results=results.filter(a=>albums.find(b=>b.id===Number(u.searchParams.get("album_id")))?.ids.has(a.id));
+      if (u.searchParams.has("filename")) results=results.filter(a=>a.file_name.includes(u.searchParams.get("filename")));
+      if (u.searchParams.has("person_id")) results=results.filter(a=>a.id===1);
+      if (u.searchParams.has("camera")) results=results.filter(a=>String(u.searchParams.get("camera")).toLowerCase()==="sony" && a.id===1);
+      if (u.searchParams.has("similar_to")) results=results.filter(a=>a.id!==Number(u.searchParams.get("similar_to"))).slice(0,60);
+      if (u.searchParams.has("orientation")) results=results.filter(a=>u.searchParams.get("orientation")==="square");
+      data = {total:results.length,stack_count,offset,limit,items:results.slice(offset,offset+limit)};
     } else if (p.startsWith("/api/photos/")) {
       const id=Number(p.split("/").pop());
       data={...photos[id-1],file_size:200,exif:{iso:100},categories:[],faces:[face]};
@@ -74,8 +124,9 @@ function fixtures() {
     else if (p === "/api/people/merge/preview") data={target:{...people[0],sample_faces:[{id:9,photo_id:1,det_score:.99,face_url:"/api/media/face/9",thumbnail_url:"/api/media/thumb/1"}]},sources:[{...people[1],sample_faces:[{id:10,photo_id:2,det_score:.98,face_url:"/api/media/face/10",thumbnail_url:"/api/media/thumb/2"}]}],distinct_photo_count:4,total_face_count:4,membership_version:membershipVersion,co_occurring_photo_count:0,co_occurring_photos:[],rejected_pair_count:0,requires_extra_confirmation:false};
     else if (p === "/api/people/merge/batch") { canUndoMerge=true; membershipVersion+=1; data={...people[0],photo_count:4,face_count:4,membership_version:membershipVersion,merge_id:1,merged_sources_count:1}; }
     else if (p === "/api/people/merge/undo") { canUndoMerge=false; membershipVersion+=1; data={status:"undone",undone_merge_id:1,restored_count:2,restored_profiles:people,membership_version:membershipVersion,can_undo_merge:false}; }
-    else if (p === "/api/duplicates") data={groups:[],total_groups:0,total_duplicate_photos:0};
+    else if (p === "/api/duplicates") data=w.audit.duplicates ? {groups:[{group_id:1,max_clip_similarity:0.99,min_hamming_distance:1,photos:[{...photos[0],file_path:"C:/Samples/Weekend/sample-1",file_size:2048},{...photos[1],file_path:"C:/Samples/Weekend/sample-2",file_size:2048}]}],total_groups:1,total_duplicate_photos:2} : {groups:[],total_groups:0,total_duplicate_photos:0};
     else if (p === "/api/stacks/suggestions") data={items:[],total:0};
+    else if (p === "/api/stacks/example/covers") data={items:[],has_manual_override:false};
     else if (p === "/api/cache/stats") data={cache_db_path:"cache.db",schema_version:1,tracked_payload_bytes:1024,disk_bytes:4096,max_cache_bytes:536870912,corruption_recoveries:0,entries:{grouping_features_cache:2,media_face_cache:2,media_clip_cache:2}};
     else if (p === "/api/cache/rebuild" && method === "POST") data={cleared:true,manual_decisions_preserved:true,job_id:"rebuild-1",stats:{cache_db_path:"cache.db",schema_version:1,tracked_payload_bytes:0,disk_bytes:4096,max_cache_bytes:536870912,corruption_recoveries:0,entries:{grouping_features_cache:0,media_face_cache:0,media_clip_cache:0}}};
     else if (p === "/api/people/unassigned-faces") data={membership_version:membershipVersion,target:null,mode:"all",scoring_mode:"centroid",model_name:"buffalo_s",ranking_available:false,ranking_unavailable_reason:null,total:0,total_unassigned:0,offset:0,limit:20,abstained_count:0,rejected_count:0,dismissed_count:0,can_undo_assignment:false,latest_assignment:null,items:[]};
@@ -96,12 +147,17 @@ async function check() {
   const button=s=>[...doc.querySelectorAll("button")].find(b=>!b.disabled && b.textContent.trim().startsWith(s));
   const click=async s=>(await until(()=>button(s),s)).click();
   const title=async s=>(await until(()=>q('[title="'+s+'"]'),s)).click();
-  const key=k=>w.dispatchEvent(new w.KeyboardEvent("keydown",{key:k}));
+  const key=(k,opts={})=>w.dispatchEvent(new w.KeyboardEvent("keydown",{key:k,...opts}));
   const setInput=(el,v)=>{ Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype,"value").set.call(el,v); el.dispatchEvent(new w.Event("input",{bubbles:true})); };
   const calls=()=>w.audit.calls.filter(x=>x==="GET /api/photos").length;
   const row=()=>q("[style*='grid-template-columns']");
   const columns=()=>row() && w.getComputedStyle(row()).gridTemplateColumns.split(" ").length;
   await until(()=>columns()>=4,"wide grid");
+  if (calls()!==1) throw Error("Expected one initial gallery page, got "+calls());
+  await title("Remove folder from library");
+  await until(()=>text().includes("Original files stay on disk"),"remove folder confirmation");
+  await click("Cancel");
+  if(w.audit.calls.some(c=>c.startsWith("DELETE /api/folders"))) throw Error("Folder removed on cancel");
   frame.style.width="790px";
   await until(()=>columns()===2,"ResizeObserver columns");
   const scroller=row().parentElement.parentElement;
@@ -114,14 +170,126 @@ async function check() {
   await sleep(450);
   if(calls()!==before) throw Error("progress refetched photos");
   q('img[alt="sample-1"]').closest("button").click();
+  await until(()=>q('[title="Set as person avatar"]'),"viewer and face");
+  const stage=await until(()=>q('div[style*="touch-action: none"]'),"zoom stage");
+  const zoom=()=>q('[role="dialog"] [aria-live="polite"]')?.textContent;
+  stage.dispatchEvent(new w.WheelEvent("wheel",{bubbles:true,cancelable:true,deltaY:-120,clientX:220,clientY:300}));
+  await until(()=>parseInt(zoom())>100,"wheel zoom");
+  stage.dispatchEvent(new w.MouseEvent("dblclick",{bubbles:true,clientX:220,clientY:300}));
+  await until(()=>zoom()==="100%","double-click fit");
+  stage.dispatchEvent(new w.MouseEvent("dblclick",{bubbles:true,clientX:220,clientY:300}));
+  await until(()=>parseInt(zoom())>100,"double-click zoom");
+  key("0"); await until(()=>zoom()==="100%","keyboard fit");
   await title("Zoom in");
   await until(()=>text().includes("125%"),"zoom");
   key("ArrowRight");
   await until(()=>w.audit.calls.includes("GET /api/photos/2"),"keyboard navigation");
+  await until(()=>zoom()==="100%","navigation resets zoom");
+  frame.style.width="900px";
+  frame.style.height="620px";
+  await sleep(120);
+  const viewerHeader=q('[role="dialog"] header');
+  if(viewerHeader.scrollWidth>viewerHeader.clientWidth+1)
+    throw Error("Viewer toolbar overflows "+viewerHeader.scrollWidth+" > "+viewerHeader.clientWidth);
   await until(()=>q('[title="Set as person avatar"]'),"face overlay");
-  key("f"); await until(()=>!q('[title="Set as person avatar"]'),"hide face boxes");
+  key("f");
+  await until(()=>q('[aria-label="Remove from favorites"]'),"favorite in viewer");
+  key("f",{shiftKey:true}); await until(()=>!q('[title="Set as person avatar"]'),"hide face boxes");
   key("i"); await until(()=>!text().includes("Details & EXIF"),"EXIF drawer");
   key("Escape");
+  await until(()=>!q('[aria-label^="Photo viewer"]'),"viewer closed");
+  await click("Favorites");
+  await until(()=>q('.grid-count')?.textContent==="1 photo","favorite collection");
+  await click("All Photos");
+  await until(()=>q('img[alt="sample-4"]'),"all photos after favorites");
+  q('[aria-label="Select sample-1"]').click();
+  await until(()=>text().includes("1 selected"),"toggle selection");
+  q('[aria-label="Select sample-3"]').dispatchEvent(new w.MouseEvent("click",{shiftKey:true,bubbles:true}));
+  await until(()=>text().includes("3 selected"),"shift selection");
+  await click("Combine photos");
+  await until(()=>text().includes("Combine into one stack?"),"stack confirmation");
+  await click("Cancel");
+  await click("Compare");
+  await click("Zoom together");
+  await until(()=>q('dialog[open] img')?.style.transform.includes("2.5"),"synchronized comparison");
+  q('[aria-label="Close comparison"]').click();
+  await click("Add to album");
+  const field=await until(()=>q('dialog[open] input'),"new album");
+  setInput(field,"First trip");
+  await click("Create and add");
+  await click("First trip");
+  await until(()=>q('.grid-count')?.textContent==="3 photos","album opened");
+  await title("Manage album"); await click("Rename album");
+  setInput(await until(()=>q('dialog[open] input'),"rename field"),"Jaipur");
+  await click("Save name");
+  await until(()=>q('h1')?.textContent==="Jaipur","renamed album");
+  q('[aria-label="Select sample-2"]').click();
+  await click("Remove from album");
+  await until(()=>q('.grid-count')?.textContent==="2 photos","remove from album");
+  await click("Undo");
+  await until(()=>q('.grid-count')?.textContent==="3 photos","restore album item");
+  await title("Find similar photos");
+  await until(()=>q('.grid-count')?.textContent==="60 photos" && !q('img[alt="sample-1"]'),"similar photos");
+  await title("Back to previous photos");
+  await until(()=>q('.grid-count')?.textContent==="3 photos","back to album");
+  q('img[alt="sample-1"]').closest("button").click();
+  await until(()=>q('[aria-label^="Photo viewer"]'),"album viewer");
+  await click("Add to album");
+  await until(()=>q("dialog[open] .album-choice"),"add to existing album");
+  const detailCount=()=>w.audit.calls.filter(c=>c.startsWith("GET /api/photos/")).length;
+  const beforeNested=detailCount();
+  key("ArrowRight");
+  await sleep(80);
+  if (detailCount()!==beforeNested) throw Error("Viewer navigated inside album dialog");
+  q('[aria-label="Close dialog"]').click();
+  await until(()=>!q('dialog[open]'),"nested dialog closed");
+  key("Escape");
+  await until(()=>!q('[aria-label^="Photo viewer"]'),"album viewer closed");
+  await title("Manage album"); await click("Delete album");
+  await until(()=>q("dialog[open] .danger-btn"),"delete album confirmation");
+  await click("Cancel");
+  if (w.audit.calls.includes("DELETE /api/albums/1")) throw Error("Album removed on cancel");
+  await title("Manage album"); await click("Delete album");
+  (await until(()=>q("dialog[open] .danger-btn"),"confirm delete album")).click();
+  await until(()=>q('.grid-count')?.textContent==="250 photos" && !button("Jaipur"),"delete keeps photos");
+  q('img[alt="sample-4"]').closest("button").dispatchEvent(new w.MouseEvent("click",{ctrlKey:true,bubbles:true}));
+  await until(()=>text().includes("1 selected"),"Ctrl selection");
+  key("a",{ctrlKey:true});
+  await until(()=>text().includes("250 selected"),"select across unloaded pages");
+  key("Escape");
+  await until(()=>!q('[aria-label="Selected photos"]'),"cancel multi-select");
+  w.audit.stacks=true;
+  await click("Weekend");
+  await until(()=>q('.grid-count')?.textContent==="248 items","grouped item count");
+  await title("Show only grouped stacks");
+  await until(()=>q('.grid-count')?.textContent==="1 stack","only collapsed stacks");
+  q('[aria-label="Open stack of 3 photos"]').click();
+  await until(()=>text().includes("Exact copies") && q('img[alt="sample-3"]'),"open stack members");
+  await click("Photos");
+  await until(()=>q('.grid-count')?.textContent==="1 stack","back to collapsed stacks");
+  w.audit.stacks=false;
+  await click("All Photos");
+  await until(()=>q('.grid-count')?.textContent==="250 photos","reset stack scope");
+  await title("Search mode"); await click("By file name");
+  setInput(q('[aria-label="Search by file name"]'),"sample-218");
+  await until(()=>q('.grid-count')?.textContent==="1 photo" && q('img[alt="sample-218"]'),"filename filter");
+  await title("Clear search");
+  await title("Search mode"); await click("By description");
+  await click("Filters");
+  const orientation=await until(()=>q('select'),"orientation control");
+  orientation.value="landscape"; orientation.dispatchEvent(new w.Event("change",{bubbles:true}));
+  await click("Apply filters");
+  await until(()=>text().includes("No matching photos"),"no results after filter");
+  await click("Clear filters");
+  await until(()=>q('img[alt="sample-1"]'),"reset filters");
+  await click("Filters");
+  const personSelect=await until(()=>q('[aria-label="Filter by person"]'),"person filter");
+  personSelect.value="1"; personSelect.dispatchEvent(new w.Event("change",{bubbles:true}));
+  setInput(q('[aria-label="Filter by camera or lens"]'),"Sony");
+  await click("Apply filters");
+  await until(()=>q('.grid-count')?.textContent==="1 photo" && text().includes("Person: Sam") && text().includes("Camera: Sony"),"person and camera filter");
+  await click("Clear filters");
+  await until(()=>q('.grid-count')?.textContent==="250 photos","clear person and camera filter");
   await click("People");
   await title("Rename person");
   const name=q("input[autofocus]") || doc.activeElement;
@@ -171,15 +339,48 @@ async function check() {
   await click("Unassigned Faces");
   await until(()=>w.audit.calls.includes("GET /api/people/unassigned-faces"),"unassigned modal");
   key("Escape");
+  w.audit.duplicates=true;
   await click("Duplicates");
-  await until(()=>text().includes("No near-duplicate photos found"),"duplicates");
+  await until(()=>text().includes("Near-Duplicate Groups (1)"),"duplicate groups");
+  await click("Compare");
+  await until(()=>q('dialog[open] h2')?.textContent==="Compare photos","compare duplicates");
+  q('[aria-label="Close comparison"]').click();
+  await until(()=>!q('dialog[open]'),"close duplicate compare");
+  w.audit.duplicates=false;
+  await click("All Photos");
+  await until(()=>row(),"photos");
+  await click("Duplicates");
+  await until(()=>text().includes("No near-duplicate photos found"),"duplicates empty");
   await click("All Photos");
   await until(()=>row(),"photos");
   w.audit.failNext=true;
-  setInput(q('[placeholder="Semantic search..."]'),"ocean");
+  setInput(q('[aria-label="Search by description"]'),"ocean");
   await until(()=>q('[role="alert"]'),"search error");
   await click("Retry");
   await until(()=>row(),"search retry");
+  setInput(q('[aria-label="Search by description"]'),"");
+  await until(()=>button("Grouped"),"back to browsing");
+  await click("People");
+  w.audit.catalogSize=100000;
+  const started=performance.now(), startCalls=calls();
+  await click("All Photos");
+  await until(()=>q('img[alt="large-1"]'),"first large catalog item");
+  const bigGrid=row().parentElement.parentElement;
+  bigGrid.scrollTop=bigGrid.scrollHeight;
+  await until(()=>q('img[alt="large-100000"]'),"100k final row");
+  const rendered=doc.querySelectorAll(".photo-tile").length;
+  if(rendered>100 || calls()-startCalls>8) throw Error("Too many tiles or requests for 100k jump");
+  const benchmark=Math.round(performance.now()-started)+" ms for 100k simulated open and jump, "+rendered+" mounted tiles";
+  await title("Compact thumbnails");
+  await until(()=>columns()>=4,"compact density");
+  await title("Large thumbnails");
+  await until(()=>columns()===2,"large density");
+  await title("Comfortable thumbnails");
+  await title("Collapse sidebar");
+  await until(()=>row().parentElement.parentElement.clientWidth>=810,"collapsed rail");
+  await title("Expand sidebar");
+  await until(()=>columns()===3 && row().parentElement.parentElement.clientWidth<700,"expanded rail");
+  w.audit.catalogSize=0;
   await click("Settings & Hardware");
   await click("Back up now");
   await until(()=>text().includes("Catalog backup verified."),"backup");
@@ -190,7 +391,7 @@ async function check() {
   await until(()=>text().includes("Settings saved."),"save");
   key("Escape");
   if(w.audit.errors.length) throw Error(w.audit.errors.join("; "));
-  return "PASS grid resize and final row; SSE burst; lightbox navigation, zoom, EXIF and face boxes; People edits & Unassigned modal; duplicates; search retry; settings & cache rebuild. No console errors.";
+  return "PASS "+benchmark+"; favorites, range select, comparison, album create/rename/remove/undo, similar images, filename and orientation filters; grid resize and final row; SSE burst; lightbox navigation, wheel/double-click/key zoom, EXIF and face boxes; People edits & Unassigned modal; duplicates; search retry; settings & cache rebuild. No console errors.";
 }
 
 const [dist, output] = process.argv.slice(2);

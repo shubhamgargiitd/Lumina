@@ -16,6 +16,8 @@ import type {
   FaceRejectionsListResponse,
   FolderItem,
   HealthResponse,
+  Library,
+  MembershipResult,
   PeopleListResponse,
   PersonCluster,
   PersonFacesResponse,
@@ -244,6 +246,48 @@ export async function resolveStackReviewSuggestion(
   );
 }
 
+export function fetchLibrary(baseUrl: string) {
+  return apiJson<Library>(baseUrl, "/api/library");
+}
+
+export function createAlbum(baseUrl: string, name: string, photoIds: number[] = []) {
+  return apiJson<MembershipResult & { album_id: number }>(baseUrl, "/api/albums", {
+    method: "POST", body: JSON.stringify({ name, photo_ids: photoIds }),
+  });
+}
+
+export function renameAlbum(baseUrl: string, albumId: number, name: string) {
+  return apiJson(baseUrl, `/api/albums/${albumId}`, {
+    method: "PATCH", body: JSON.stringify({ name }),
+  });
+}
+
+export function deleteAlbum(baseUrl: string, albumId: number) {
+  return apiJson(baseUrl, `/api/albums/${albumId}`, { method: "DELETE" });
+}
+
+export function changeAlbumPhotos(baseUrl: string, albumId: number, photoIds: number[], present: boolean) {
+  return apiJson<MembershipResult>(baseUrl, `/api/albums/${albumId}/photos`, {
+    method: "PUT", body: JSON.stringify({ photo_ids: photoIds, present }),
+  });
+}
+
+export function changeFavorites(baseUrl: string, photoIds: number[], present: boolean) {
+  return apiJson<MembershipResult>(baseUrl, "/api/favorites", {
+    method: "PUT", body: JSON.stringify({ photo_ids: photoIds, present }),
+  });
+}
+
+function addFilters(params: URLSearchParams, filter?: PhotoFilter) {
+  if (!filter) return;
+  for (const key of ["folder_id", "person_id", "trip_id", "category", "scene_cluster_id",
+    "date_from", "date_to", "album_id", "favorite", "unfiled", "has_gps", "has_faces",
+    "orientation", "filename", "camera"] as const) {
+    const value = filter[key];
+    if (value != null && value !== "") params.set(key, String(value));
+  }
+}
+
 export async function fetchPhotos(
   baseUrl: string,
   opts: {
@@ -266,13 +310,7 @@ export async function fetchPhotos(
   if (opts.stacksOnly) params.set("stacks_only", "true");
   if (opts.stackId) params.set("stack_id", opts.stackId);
   if (opts.search?.trim()) params.set("search", opts.search.trim());
-  if (opts.filter?.folder_id != null) params.set("folder_id", String(opts.filter.folder_id));
-  if (opts.filter?.person_id != null) params.set("person_id", String(opts.filter.person_id));
-  if (opts.filter?.trip_id != null) params.set("trip_id", String(opts.filter.trip_id));
-  if (opts.filter?.category) params.set("category", opts.filter.category);
-  if (opts.filter?.scene_cluster_id != null) {
-    params.set("scene_cluster_id", String(opts.filter.scene_cluster_id));
-  }
+  addFilters(params, opts.filter);
   return apiJson<PhotoListResponse>(baseUrl, `/api/photos?${params.toString()}`);
 }
 
@@ -706,15 +744,8 @@ export async function searchPhotos(
     sort: opts.sort ?? (opts.q?.trim() ? "relevance" : "date_desc"),
   });
   if (opts.q?.trim()) params.set("q", opts.q.trim());
-  if (opts.filter?.folder_id != null) params.set("folder_id", String(opts.filter.folder_id));
-  if (opts.filter?.person_id != null) params.set("person_id", String(opts.filter.person_id));
-  if (opts.filter?.trip_id != null) params.set("trip_id", String(opts.filter.trip_id));
-  if (opts.filter?.category) params.set("category", opts.filter.category);
-  if (opts.filter?.scene_cluster_id != null) {
-    params.set("scene_cluster_id", String(opts.filter.scene_cluster_id));
-  }
-  if (opts.filter?.date_from) params.set("date_from", opts.filter.date_from);
-  if (opts.filter?.date_to) params.set("date_to", opts.filter.date_to);
+  addFilters(params, opts.filter);
+  if (opts.filter?.similar_to != null) params.set("similar_to", String(opts.filter.similar_to));
   return apiJson<SearchResponse>(baseUrl, `/api/search?${params.toString()}`);
 }
 

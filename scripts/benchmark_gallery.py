@@ -35,9 +35,10 @@ def benchmark():
                 times = []
                 for _ in range(3):
                     start = perf_counter()
-                    rows, total = db.query_photos(limit=120, **options)
+                    rows, total, stack_count = db.query_photo_page(limit=120, **options)
                     times.append(1000 * (perf_counter() - start))
                     assert total == expected and len(rows) == 120
+                    assert stack_count == (20000 if options else 0)
                     assert len({row["id"] for row in rows}) == 120
                 print(f"{mode}: {total} tiles, median first page {median(times):.1f} ms")
         finally:

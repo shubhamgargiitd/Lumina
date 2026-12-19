@@ -10,6 +10,8 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from backend.photo_filters import LibraryFilters, photo_predicates
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -99,11 +101,25 @@ CREATE TABLE IF NOT EXISTS photos (
     scene_category_score REAL,
     faces_processed      INTEGER NOT NULL DEFAULT 0,
     clip_processed       INTEGER NOT NULL DEFAULT 0,
+    favorite             INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0, 1)),
     ingest_status        TEXT NOT NULL DEFAULT 'indexed',
     error_message        TEXT,
     created_at           TEXT NOT NULL,
     updated_at           TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_favorite_date ON photos(effective_at, id) WHERE favorite=1;
+CREATE TABLE IF NOT EXISTS albums (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    name      TEXT NOT NULL,
+    name_key  TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS album_photos (
+    album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+    photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    PRIMARY KEY (album_id, photo_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_album_photos_photo ON album_photos(photo_id);
 
 CREATE TABLE IF NOT EXISTS faces (
     id                    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -310,6 +326,7 @@ CREATE TABLE IF NOT EXISTS photo_quality_scores (
 );
 CREATE INDEX IF NOT EXISTS idx_photos_folder ON photos(folder_id);
 CREATE INDEX IF NOT EXISTS idx_photos_effective_at ON photos(effective_at DESC);
+CREATE INDEX IF NOT EXISTS idx_indexed_date ON photos(effective_at DESC, id DESC) WHERE ingest_status='indexed';
 CREATE INDEX IF NOT EXISTS idx_photos_trip ON photos(trip_cluster_id);
 CREATE INDEX IF NOT EXISTS idx_photos_scene_cluster ON photos(scene_cluster_id);
 CREATE INDEX IF NOT EXISTS idx_photos_scene_cat ON photos(scene_category);
@@ -336,6 +353,7 @@ class Database:
     def _create_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.create_function("casefold", 1, str.casefold, deterministic=True)
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
@@ -372,6 +390,7 @@ class Database:
             # Add columns before creating indexes that reference them on older galleries.
             migrations = {
                 "photos": {
+                    "favorite": "INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0, 1))",
                     "lens_model": "TEXT", "exif_json": "TEXT", "clip_embedding": "BLOB",
                     "scene_cluster_id": "INTEGER REFERENCES scene_clusters(id) ON DELETE SET NULL",
                     "trip_cluster_id": "INTEGER REFERENCES trip_clusters(id) ON DELETE SET NULL",
@@ -1156,7 +1175,11 @@ class Database:
     # ------------------------------------------------------------------
     # Querying Photos, Detail, Media Lookup, Stats
     # ------------------------------------------------------------------
-    def query_photos(
+    def query_photos(self, *args: Any, **kwargs: Any) -> Tuple[List[Dict[str, Any]], int]:
+        rows, total, _ = self.query_photo_page(*args, **kwargs)
+        return rows, total
+
+    def query_photo_page(
         self,
         offset: int = 0,
         limit: int = 100,
@@ -1170,29 +1193,14 @@ class Database:
         grouped: bool = False,
         stacks_only: bool = False,
         stack_id: Optional[str] = None,
-    ) -> Tuple[List[Dict[str, Any]], int]:
-        where_clauses = ["p.ingest_status = 'indexed'"]
-        params: List[Any] = []
-
-        if folder_id is not None:
-            where_clauses.append("p.folder_id = ?")
-            params.append(folder_id)
-        if person_id is not None:
-            where_clauses.append(
-                "EXISTS (SELECT 1 FROM faces f WHERE f.photo_id = p.id AND f.person_cluster_id = ?)"
-            )
-            params.append(person_id)
-        if trip_id is not None:
-            where_clauses.append("p.trip_cluster_id = ?")
-            params.append(trip_id)
-        if category is not None:
-            where_clauses.append(
-                "EXISTS (SELECT 1 FROM photo_categories pc WHERE pc.photo_id = p.id AND pc.category_name = ?)"
-            )
-            params.append(category)
-        if scene_cluster_id is not None:
-            where_clauses.append("p.scene_cluster_id = ?")
-            params.append(scene_cluster_id)
+        date_from: str | None = None,
+        date_to: str | None = None,
+        library: LibraryFilters | None = None,
+    ) -> Tuple[List[Dict[str, Any]], int, int]:
+        where_clauses, params = photo_predicates(
+            person_id=person_id, trip_id=trip_id, category=category, scene_cluster_id=scene_cluster_id,
+            folder_id=folder_id, date_from=date_from, date_to=date_to, library=library,
+        )
         if search:
             like = f"%{search.strip()}%"
             where_clauses.append(
@@ -1211,48 +1219,85 @@ class Database:
         )
 
         conn = self.get_conn()
-        # Rank only matching members, so a cover outside this folder never hides a hit.
-        source = "photos p"
-        extra = ""
-        if grouped or stack_id or stacks_only:
-            members = "JOIN" if (stacks_only or stack_id) else "LEFT JOIN"
-            source = f"""(
-                SELECT p.id, p.effective_at, m.stack_id, m.kind AS stack_kind,
-                       m.reason AS stack_reason,
-                       COALESCE(s.expanded,0) AS expanded,
-                       COUNT(*) OVER w AS stack_size,
-                       ROW_NUMBER() OVER (w ORDER BY (p.id IS s.cover) DESC,
-                                          m.score DESC, p.id) AS position
+        columns = """p.id, p.folder_id, p.file_name, p.width, p.height, p.taken_at,
+                     p.effective_at, p.gps_lat, p.gps_lon, p.trip_cluster_id,
+                     p.scene_cluster_id, p.scene_category, p.favorite"""
+        if not (grouped or stack_id or stacks_only):
+            rows = conn.execute(f"""
+                SELECT {columns} FROM photos p WHERE {where_sql}
+                ORDER BY {order_sql} LIMIT ? OFFSET ?
+            """, [*params, limit, offset]).fetchall()
+            if not rows and offset == 0 and limit > 0:
+                return [], 0, 0
+            total = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {where_sql}", params).fetchone()[0]
+            return [dict(r) for r in rows], total, 0
+
+        # Rank only matching stacked members; unstacked photos bypass window sorting.
+        # A saved cover outside the current filter must never hide a hit.
+        stacked = f"""
+            SELECT p.id, p.effective_at, m.stack_id, COALESCE(s.expanded,0) AS expanded,
+                   COUNT(*) OVER w AS stack_size, FIRST_VALUE(p.id) OVER w AS winner
+                   {", (p.id IS s.cover) AS chosen, m.score" if stack_id else ""}
+            FROM stack_members m
+            JOIN photos p ON p.id=m.photo_id AND m.digest=p.sha256
+            LEFT JOIN stack_preferences s ON s.stack_id=m.stack_id
+            WHERE {where_sql}
+            WINDOW w AS (
+                PARTITION BY m.stack_id
+                ORDER BY (p.id IS s.cover) DESC, m.score DESC, p.id
+                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+            )
+        """
+        if stack_id:
+            visible_sql = stacked
+            order_sql = "p.chosen DESC, p.score DESC, p.id"
+            count_stacks = "0"
+            query_params = [*params, limit, offset]
+            count_params = params
+        elif stacks_only:
+            visible_sql = f"SELECT * FROM ({stacked}) WHERE stack_size>1 AND winner=id AND expanded=0"
+            count_stacks = "COUNT(*) OVER ()"
+            query_params = [*params, limit, offset]
+            count_params = params
+        else:
+            visible_sql = f"""
+                SELECT id, effective_at, stack_id, expanded, stack_size, winner
+                FROM ({stacked}) WHERE winner=id OR expanded=1
+                UNION ALL
+                SELECT p.id, p.effective_at, NULL AS stack_id, 0 AS expanded, 1 AS stack_size, p.id AS winner
                 FROM photos p
-                {members} stack_members m ON m.photo_id=p.id AND m.digest=p.sha256
-                LEFT JOIN stack_preferences s ON s.stack_id=m.stack_id
                 WHERE {where_sql}
-                WINDOW w AS (PARTITION BY COALESCE(m.stack_id,p.id))
-            ) ranked JOIN photos p ON p.id=ranked.id"""
-            where_sql = "1" if stack_id else "(position=1 OR expanded=1)"
-            if stacks_only and not stack_id:
-                where_sql = "stack_size>1 AND position=1 AND expanded=0"
-            extra = ", stack_id, stack_kind, stack_reason, stack_size, expanded"
-            if stack_id:
-                order_sql = "position"
-        # Rank once for both the page and total. Keep the index-only count for flat views.
-        count_column = ", COUNT(*) OVER () AS page_total" if extra else ""
+                  AND NOT EXISTS (SELECT 1 FROM stack_members m WHERE m.photo_id=p.id AND m.digest=p.sha256)
+            """
+            count_stacks = "SUM(stack_size>1 AND expanded=0) OVER ()"
+            query_params = [*params, *params, limit, offset]
+            count_params = [*params, *params]
+
         rows = conn.execute(f"""
-            SELECT p.id, p.folder_id, p.file_name, p.width, p.height, p.taken_at,
-                   p.effective_at, p.gps_lat, p.gps_lon, p.trip_cluster_id,
-                   p.scene_cluster_id, p.scene_category {extra} {count_column}
-            FROM {source} WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?
-        """, [*params, limit, offset]).fetchall()
-        if extra and rows:
-            total = rows[0]["page_total"]
+            WITH visible AS ({visible_sql}), page AS (
+                SELECT p.*, COUNT(*) OVER () AS page_total, {count_stacks} AS stack_count
+                FROM visible p
+                ORDER BY {order_sql} LIMIT ? OFFSET ?
+            )
+            SELECT {columns}, page.stack_id, page.stack_size, page.expanded,
+                   m.kind AS stack_kind, m.reason AS stack_reason, page.page_total, page.stack_count
+            FROM page JOIN photos p ON p.id=page.id
+            LEFT JOIN stack_members m ON m.photo_id=page.id AND m.stack_id=page.stack_id
+            ORDER BY {order_sql.replace("p.", "page.")}
+        """, query_params).fetchall()
+        if rows:
             items = [dict(r) for r in rows]
             for item in items:
-                del item["page_total"]
-            return items, total
-        if not rows and offset == 0 and limit > 0:
-            return [], 0
-        total = conn.execute(f"SELECT COUNT(*) FROM {source} WHERE {where_sql}", params).fetchone()[0]
-        return [dict(r) for r in rows], total
+                del item["page_total"], item["stack_count"]
+            return items, rows[0]["page_total"], rows[0]["stack_count"]
+        if offset == 0 and limit > 0:
+            return [], 0, 0
+        # Out-of-range pages have no row carrying the window totals.
+        total, count = conn.execute(f"""
+            SELECT COUNT(*), COALESCE(SUM(stack_size>1 AND expanded=0), 0)
+            FROM ({visible_sql})
+        """, count_params).fetchone()
+        return [], total, 0 if stack_id else count
 
     def get_photo_detail(self, photo_id: int) -> Optional[Dict[str, Any]]:
         conn = self.get_conn()

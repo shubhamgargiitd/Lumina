@@ -18,6 +18,9 @@ def test_build_sidecar_uses_onedir_and_avoids_duplicate_onnxruntime_data() -> No
     assert "--collect-binaries onnxruntime" in script
     assert "--collect-submodules onnxruntime" in script
     assert "--collect-all torchvision" in script
+    assert "--collect-submodules lumina_grouping" in script
+    assert "--collect-all timm" in script
+    assert "--collect-all safetensors" in script
     assert "insightface\\data\\objects" in script
 
     dev_ps1 = (REPO_ROOT / "scripts" / "dev.ps1").read_text(encoding="utf-8")
@@ -53,11 +56,31 @@ def test_frozen_onedir_config_and_data_dir_resolution(tmp_path: Path, monkeypatc
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(internal_dir), raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    monkeypatch.delenv("GALLERY_DATA_DIR", raising=False)
 
     resolved_cfg = resolve_default_config_path()
     assert resolved_cfg == cfg_file
     assert load_config(resolved_cfg).scenes.batch_size_gpu == 32
     assert resolve_default_data_dir() == local_app_data / "PhotoGallery"
+    monkeypatch.setenv("GALLERY_DATA_DIR", str(tmp_path / "test gallery"))
+    assert resolve_default_data_dir() == tmp_path / "test gallery"
+
+
+def test_grouping_models_packaged_in_the_directory_the_sidecar_uses():
+    stage = (REPO_ROOT / "backend/scripts/stage_models.py").read_text(encoding="utf-8")
+    shell = (REPO_ROOT / "src-tauri/src/lib.rs").read_text(encoding="utf-8")
+    assert 'grouping = Path("grouping/weights")' in stage
+    assert "model.verify(target / grouping / model.filename)" in stage
+    assert '.env("GALLERY_GROUPING_WEIGHTS", models.join("grouping/weights"))' in shell
+
+
+def test_release_versions_match():
+    import tomllib
+    from backend import __version__
+    for path in ["package.json", "frontend/package.json", "src-tauri/tauri.conf.json"]:
+        assert json.loads((REPO_ROOT / path).read_text(encoding="utf-8"))["version"] == __version__
+    for path, key in [("backend/pyproject.toml", "project"), ("src-tauri/Cargo.toml", "package")]:
+        assert tomllib.loads((REPO_ROOT / path).read_text(encoding="utf-8"))[key]["version"] == __version__
 
 
 def test_built_sidecar_executable_under_msi_2gb_limit() -> None:

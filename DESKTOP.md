@@ -1,8 +1,19 @@
 # Lumina for this Windows workspace
 
-Open **Lumina-V2.6.exe** (or **Lumina-V2.5.exe** / **Lumina-V2.exe** / **Lumina.exe** for prior workspace releases) in the project root. It starts the local backend on a private loopback port and opens the embedded gallery. There is no separate browser or terminal step. Keep the project in its build location with its Python environment, local weights and data folder.
+Open **Lumina-V2.9.exe** in the project root. It starts the local backend on a private loopback port and opens the embedded gallery. Keep this project in its build location with its Python environment, local weights and data folder. This is the smallest option for this computer. It uses the existing workspace catalog in `data/desktop`.
 
-## Try V2.6 on a separate catalog
+## Organize photos in V2.9
+
+- Use **Ctrl+click** to select individual photos, **Shift+click** for a range and **Ctrl+A** for up to 5,000 results. Selecting a collapsed stack picks its cover. Open the stack to choose individual members.
+- Select two to four photos to compare them. Mark favorites with the heart or **F** in the viewer. Change album membership from the selection bar. Undo reverses only the entries changed by the last action. Removing an album leaves the original files in place.
+- Press **Ctrl+F** or **/** to search. Choose a description or file name, refine the results with **Filters**, or use **Find similar** for up to 60 other indexed images.
+- In the viewer, use the wheel or double-click to zoom, drag to pan, **0** to fit, **1** for actual size, **I** for details, **Shift+F** for faces, and **Esc** to close.
+
+## Standalone Windows package
+
+Keep the MSI and all seven CAB files together in `release-archive/Lumina-V2.9-x64`. The package includes a second copy of the runtime and models for computers without this checkout. The installed application uses `%LOCALAPPDATA%\PhotoGallery` by default. WebView2 must be present for offline installation. The local build is unsigned. Installing it on this workspace computer would consume roughly another 6.84 GiB before catalogs, previews and installer overhead.
+
+## Try V2.9 on a separate catalog
 
 Close any running Lumina windows. In PowerShell at the project root, run the following to start with a fresh catalog and isolated WebView settings. Add a small test folder in that window. The test catalog stays on disk in the printed location.
 
@@ -12,7 +23,7 @@ Close any running Lumina windows. In PowerShell at the project root, run the fol
     New-Item -ItemType Directory -Path $testRoot | Out-Null
     Write-Output $testRoot
     $start = [System.Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = (Resolve-Path .\Lumina-V2.6.exe).Path
+    $start.FileName = (Resolve-Path .\Lumina-V2.9.exe).Path
     $start.UseShellExecute = $false
     $start.EnvironmentVariables.Remove("GALLERY_DEV_BACKEND_URL")
     $start.EnvironmentVariables["GALLERY_DATA_DIR"] = Join-Path $testRoot "catalog"
@@ -75,7 +86,7 @@ $recovered = Join-Path (Resolve-Path .\data).Path ("recovered-" + [guid]::NewGui
 & .\backend\.venv\Scripts\python.exe -m backend.services.catalog_backup restore $copy.FullName $recovered
 if ($LASTEXITCODE -ne 0) { throw "Restore failed" }
 $start = [System.Diagnostics.ProcessStartInfo]::new()
-$start.FileName = (Resolve-Path .\Lumina-V2.6.exe).Path
+$start.FileName = (Resolve-Path .\Lumina-V2.9.exe).Path
 $start.UseShellExecute = $false
 $start.EnvironmentVariables.Remove("GALLERY_DEV_BACKEND_URL")
 $start.EnvironmentVariables["GALLERY_DATA_DIR"] = $recovered
@@ -87,4 +98,4 @@ Only the restored copy has pending scans cancelled. It still references the orig
 
 ## Rebuild
 
-Run `powershell -ExecutionPolicy Bypass -File scripts/build_desktop.ps1 -OutputName Lumina-V2.6.exe` (or `-OutputName Lumina-V2.exe` / `npm run build:desktop` with Lumina closed to update `Lumina.exe`). The script uses the existing local Python environment, DINOv2 and SigLIP weights in `data/grouping/weights`, gallery models in `data/models`, and Rust target under `src-tauri/target`. It embeds the React bundle and binds the executable to this checkout. Rebuild if the checkout moves. Old installers do not contain this version.
+Run `powershell -ExecutionPolicy Bypass -File scripts/build_desktop.ps1 -OutputName Lumina-V2.9.exe` with Lumina closed. This embeds the React bundle and binds the executable to this checkout. Rebuild if the checkout moves. Reserve `npm run build:sidecar` for producing a new standalone installer. That build stages about 6.83 GiB twice and writes about 4.84 GiB of release files, plus compiler and WiX temporary data.

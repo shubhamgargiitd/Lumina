@@ -18,17 +18,22 @@ RELEASE = ROOT / "src-tauri/target/release"
 def prepare(device, work, release):
     images = work / "images"
     images.mkdir()
-    shutil.copy(release / "_internal/insightface/data/images/t1.jpg", images)
+    samples = release / "_internal/insightface/data/images"
+    shutil.copy(samples / "t1.jpg", images)
+    shutil.copy(samples / "t1.jpg", images / "copy.jpg")
+    shutil.copy(samples / "mask_blue.jpg", images)
     config = (release / "_internal/config.yaml").read_text(encoding="utf-8")
     config, count = re.subn(r"prefer_gpu: (true|false)", "prefer_gpu: " + str(device == "cuda").lower(), config)
     assert count == 1
     (work / "config.yaml").write_text(config, encoding="utf-8")
 
 
-def verify(device, work, release, *, restart=False):
+def verify(device, work, release, *, models=None, restart=False):
     images = work / "images"
+    models = models or release / "models"
     env = dict(os.environ, HF_HUB_OFFLINE="1", NO_ALBUMENTATIONS_UPDATE="1",
-               GALLERY_DATA_DIR=str(work), GALLERY_MODELS_DIR=str(release / "models"))
+               GALLERY_DATA_DIR=str(work), GALLERY_MODELS_DIR=str(models),
+               GALLERY_GROUPING_WEIGHTS=str(models / "grouping/weights"))
     if device == "cpu":
         env["CUDA_VISIBLE_DEVICES"] = "-1"
     log = work / "backend.log"
@@ -58,19 +63,30 @@ def verify(device, work, release, *, restart=False):
                 time.sleep(.5)
             else:
                 raise RuntimeError("Backend startup failed")
-            health = json.loads(request("/health"))
+            while True:
+                health = json.loads(request("/health"))
+                if not health.get("hardware_pending"):
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Hardware detection did not finish")
+                time.sleep(.3)
             provider = device.upper() + "ExecutionProvider"
             assert health["db_ready"] and health["hardware"]["onnx_provider"] == provider, health
+            assert health["version"] == "2.9.0", health
             if restart:
                 saved = json.loads((work / "expected.json").read_text())
                 assert json.loads(request("/api/settings"))["scenes"]["batch_size_gpu"] == saved["batch"]
                 rows = json.loads(request("/api/photos"))
-                assert rows["total"] == 1 and rows["items"][0]["id"] == saved["id"]
+                assert rows["total"] == 3 and sorted(p["id"] for p in rows["items"]) == saved["ids"]
+                picks = json.loads(request(f"/api/photos?favorite=true&album_id={saved['album_id']}"))
+                assert picks["total"] == 1 and picks["items"][0]["id"] == saved["id"]
                 assert request(saved["thumb"]).startswith(b"RIFF")
                 assert (images / "t1.jpg").read_bytes() == (release / "_internal/insightface/data/images/t1.jpg").read_bytes()
+                assert (images / "copy.jpg").read_bytes() == (images / "t1.jpg").read_bytes()
+                assert (images / "mask_blue.jpg").read_bytes() == (release / "_internal/insightface/data/images/mask_blue.jpg").read_bytes()
                 request("/api/shutdown", {})
                 assert proc.wait(30) == 0
-                print(device, "PASS restart, settings, photo, thumbnail and original bytes", flush=True)
+                print(device, "PASS restart, settings, album, favorite, photo IDs, preview and original bytes", flush=True)
                 return
             if device == "cpu":
                 subprocess.run(
@@ -78,7 +94,7 @@ def verify(device, work, release, *, restart=False):
                     cwd=ROOT, input=request("/openapi.json"), check=True, timeout=60,
                 )
             request("/api/folders", {"path": str(images), "trigger_scan": True})
-            deadline = time.monotonic() + 240
+            deadline = time.monotonic() + 480
             while time.monotonic() < deadline:
                 time.sleep(1)
                 if not json.loads(request("/health"))["active_job"] and "Scene CLIP stage finished" in output():
@@ -88,15 +104,30 @@ def verify(device, work, release, *, restart=False):
             faces = next(line for line in output().splitlines() if "Face detection stage finished" in line)
             assert faces.count(provider) == 5 and re.search(r"faces=[1-9]", faces), faces
             assert "device=" + device in next(line for line in output().splitlines() if "Scene CLIP stage finished" in line)
-            result = json.loads(request("/api/search?q=person"))
+            result = json.loads(request("/api/search?q=person&filename=t1.jpg"))
             item, = result["items"]
             assert item["file_name"] == "t1.jpg" and math.isfinite(item["score"])
             assert request(item["thumbnail_url"]).startswith(b"RIFF")
+            ids = sorted(p["id"] for p in json.loads(request("/api/photos"))["items"])
+            assert len(ids) == 3
+            cache = json.loads(request("/api/cache/stats"))["entries"]
+            assert cache["grouping_features_cache"] >= 2, cache
+            stacks = json.loads(request("/api/photos?stacks_only=true"))
+            assert stacks["total"] >= 1 and stacks["items"][0]["stack_size"] >= 2
+            matches = json.loads(request(f"/api/search?similar_to={item['id']}"))
+            assert matches["items"][0]["file_name"] == "copy.jpg", matches
+            album = json.loads(request("/api/albums", {"name": "Verified album", "photo_ids": ids}))
+            request("/api/favorites", {"photo_ids": [item["id"]], "present": True}, "PUT")
+            backup = json.loads(request("/api/backups", {}))
+            assert not backup["warning"] and (work / "backups" / backup["latest"]).is_file()
+            print(device, "PASS grouping features", cache["grouping_features_cache"],
+                  "stacks", stacks["total"], "image search, favorites, album and backup", flush=True)
             current = json.loads(request("/api/settings"))["scenes"]["batch_size_gpu"]
             batch = 12 if current != 12 else 16
             request("/api/settings", {"scenes": {"batch_size_gpu": batch}}, "PATCH")
             (work / "expected.json").write_text(json.dumps({
-                "id": item["id"], "thumb": item["thumbnail_url"], "batch": batch,
+                "id": item["id"], "ids": ids, "album_id": album["album_id"],
+                "thumb": item["thumbnail_url"], "batch": batch,
             }))
             request("/api/shutdown", {})
             assert proc.wait(30) == 0
@@ -113,14 +144,16 @@ def verify(device, work, release, *, restart=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--release", type=Path, default=RELEASE)
+    parser.add_argument("--models", type=Path, help="Separate staged weights directory before Tauri bundling")
     parser.add_argument("--device", choices=("cpu", "cuda", "both"), default="both")
     args = parser.parse_args()
     build = ROOT / "backend/build"
     build.mkdir(exist_ok=True)
     release = args.release.resolve()
+    models = args.models.resolve() if args.models else None
     for mode in (("cpu", "cuda") if args.device == "both" else (args.device,)):
         with tempfile.TemporaryDirectory(dir=build) as directory:
             work = Path(directory)
             prepare(mode, work, release)
-            verify(mode, work, release)
-            verify(mode, work, release, restart=True)
+            verify(mode, work, release, models=models)
+            verify(mode, work, release, models=models, restart=True)

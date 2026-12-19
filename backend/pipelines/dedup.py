@@ -59,7 +59,7 @@ def find_duplicate_groups(
             """
             SELECT p.id, p.folder_id, p.file_name, p.file_path, p.file_size,
                    p.width, p.height, p.effective_at, p.thumbnail_path,
-                   p.clip_embedding, p.sha256, h.phash
+                   p.clip_embedding, p.sha256, p.favorite, h.phash
             FROM photos p
             LEFT JOIN photo_hashes h ON h.photo_id = p.id
             WHERE p.ingest_status = 'indexed'
@@ -82,15 +82,10 @@ def find_duplicate_groups(
         if not phash or row["clip_embedding"] is None:
             continue
 
-        vec = blob_to_vector(row["clip_embedding"])
-        norm = float(np.linalg.norm(vec))
-        if norm <= 0.0:
-            continue
-        vec = vec / norm
-
         candidates.append(
             {
                 "id": row["id"],
+                "favorite": bool(row["favorite"]),
                 "folder_id": row["folder_id"],
                 "file_name": row["file_name"],
                 "file_path": row["file_path"],
@@ -100,7 +95,7 @@ def find_duplicate_groups(
                 "effective_at": row["effective_at"],
                 "thumbnail_url": f"/api/media/thumb/{row['id']}",
                 "phash": phash,
-                "vec": vec,
+                "clip_blob": row["clip_embedding"],
             }
         )
 
@@ -112,7 +107,7 @@ def find_duplicate_groups(
             )
 
     n = len(candidates)
-    if n < 2:
+    if n < 2 or max_hamming < 0:
         return {"groups": [], "total_groups": 0, "total_duplicate_photos": 0}
 
     parent = list(range(n))
@@ -128,20 +123,61 @@ def find_duplicate_groups(
         if ra != rb:
             parent[rb] = ra
 
+    vec_cache: Dict[int, Optional[np.ndarray]] = {}
+
+    def _get_unit_vec(idx: int) -> Optional[np.ndarray]:
+        if idx in vec_cache:
+            return vec_cache[idx]
+        vec = blob_to_vector(candidates[idx]["clip_blob"])
+        norm = float(np.linalg.norm(vec))
+        if not np.isfinite(norm) or norm <= 0.0:
+            vec_cache[idx] = None
+            return None
+        unit = vec / norm
+        vec_cache[idx] = unit
+        return unit
+
     pair_metrics: Dict[Tuple[int, int], Tuple[float, int]] = {}
-    for i in range(n):
-        ci = candidates[i]
-        for j in range(i + 1, n):
-            cj = candidates[j]
-            hdist = hamming_distance(ci["phash"], cj["phash"])
-            if hdist > max_hamming:
+    all_64bit = all(len(c["phash"]) <= 16 for c in candidates)
+    if all_64bit:
+        hashes_u64 = np.array([int(c["phash"], 16) for c in candidates], dtype=np.uint64)
+        for i in range(n - 1):
+            dists = np.bitwise_count(hashes_u64[i + 1 :] ^ hashes_u64[i])
+            hits = np.flatnonzero(dists <= max_hamming)
+            if hits.size == 0:
                 continue
-            if ci["vec"].shape[0] != cj["vec"].shape[0]:
+            vi = _get_unit_vec(i)
+            if vi is None:
                 continue
-            sim = float(np.dot(ci["vec"], cj["vec"]))
-            if sim >= clip_threshold:
-                union(i, j)
-                pair_metrics[(i, j)] = (sim, hdist)
+            for off in hits:
+                j = i + 1 + int(off)
+                vj = _get_unit_vec(j)
+                if vj is None or vi.shape[0] != vj.shape[0]:
+                    continue
+                sim = float(np.dot(vi, vj))
+                if sim >= clip_threshold:
+                    union(i, j)
+                    pair_metrics[(i, j)] = (sim, int(dists[off]))
+    else:
+        for i in range(n):
+            ci = candidates[i]
+            vi = None
+            for j in range(i + 1, n):
+                cj = candidates[j]
+                hdist = hamming_distance(ci["phash"], cj["phash"])
+                if hdist > max_hamming:
+                    continue
+                if vi is None:
+                    vi = _get_unit_vec(i)
+                    if vi is None:
+                        break
+                vj = _get_unit_vec(j)
+                if vj is None or vi.shape[0] != vj.shape[0]:
+                    continue
+                sim = float(np.dot(vi, vj))
+                if sim >= clip_threshold:
+                    union(i, j)
+                    pair_metrics[(i, j)] = (sim, hdist)
 
     comp_map: Dict[int, List[int]] = {}
     for idx in range(n):
@@ -157,6 +193,9 @@ def find_duplicate_groups(
             continue
 
         anchor = indices[0]
+        anchor_vec = _get_unit_vec(anchor)
+        if anchor_vec is None:
+            continue
         max_sim = 0.0
         min_hdist = max_hamming
         photos_out: List[Dict[str, Any]] = []
@@ -171,7 +210,8 @@ def find_duplicate_groups(
                 if pair in pair_metrics:
                     sim_to_anchor, hdist_to_anchor = pair_metrics[pair]
                 else:
-                    sim_to_anchor = float(np.dot(candidates[anchor]["vec"], c["vec"]))
+                    c_vec = _get_unit_vec(idx)
+                    sim_to_anchor = float(np.dot(anchor_vec, c_vec)) if c_vec is not None else 0.0
                     hdist_to_anchor = hamming_distance(candidates[anchor]["phash"], c["phash"])
 
                 max_sim = max(max_sim, sim_to_anchor)
@@ -180,6 +220,7 @@ def find_duplicate_groups(
             photos_out.append(
                 {
                     "id": c["id"],
+                    "favorite": c["favorite"],
                     "folder_id": c["folder_id"],
                     "file_name": c["file_name"],
                     "file_path": c["file_path"],

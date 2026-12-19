@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Lumina Photo Gallery",
-  "version": "0.1.0",
+  "version": "2.9.0",
   "identifier": "com.lumina.photogallery",
   "build": {
     "beforeDevCommand": "npm --prefix frontend run dev",

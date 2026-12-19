@@ -1,4 +1,6 @@
 $ErrorActionPreference = "Stop"
+$env:HF_HUB_OFFLINE = "1"
+$env:NO_ALBUMENTATIONS_UPDATE = "1"
 
 $BackendDir = Split-Path -Parent $PSScriptRoot
 $RepoRoot = Split-Path -Parent $BackendDir
@@ -46,6 +48,9 @@ Write-Host "Building PyInstaller sidecar (--onedir): $OutName"
     --collect-all torchvision `
     --collect-all reverse_geocoder `
     --collect-all open_clip `
+    --collect-submodules lumina_grouping `
+    --collect-all timm `
+    --collect-all safetensors `
     --collect-all insightface `
     --hidden-import uvicorn.logging `
     --hidden-import uvicorn.loops.auto `
@@ -73,7 +78,11 @@ if (Test-Path $InternalDir) {
 
 Copy-Item -Force $SidecarExe (Join-Path $BinariesDir "$OutName.exe")
 if (Test-Path $WorkDir) {
-    Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
+    $expected = [IO.Path]::GetFullPath((Join-Path $RepoRoot 'backend\build\pyinstaller'))
+    if ((Resolve-Path -LiteralPath $WorkDir).Path -ne $expected -or (Get-Item -LiteralPath $WorkDir).LinkType) {
+        throw "Unexpected PyInstaller work directory: $WorkDir"
+    }
+    Remove-Item -LiteralPath $expected -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "Sidecar built at $BinariesDir\$OutName.exe (runtime dir: $InternalDir)"

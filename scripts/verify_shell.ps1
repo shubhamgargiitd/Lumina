@@ -70,6 +70,7 @@ try {
         $executable = Join-Path $ReleaseDir 'lumina-photo-gallery.exe'
         $backendPattern = '^gallery-backend\.exe$'
         $env:LOCALAPPDATA = $probeDir.FullName
+        $env:GALLERY_DATA_DIR = $null
         $gallery = Join-Path $probeDir.FullName 'PhotoGallery'
     }
     $timer = [Diagnostics.Stopwatch]::StartNew()

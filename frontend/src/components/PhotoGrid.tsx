@@ -3,9 +3,9 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ArrowLeft,
   Check,
-  FolderPlus,
-  GitMerge,
+  Heart,
   ImageOff,
+  ScanSearch,
   Layers,
   Loader2,
   MapPin,
@@ -34,16 +34,27 @@ import type {
   StackReviewSuggestion,
 } from "../api/types";
 
+import { usePhotoSelection } from "../hooks/usePhotoSelection";
+import { ComparePhotos } from "./ComparePhotos";
+import { EmptyGallery } from "./EmptyGallery";
+import { Dialog } from "./LibraryDialogs";
+import { GridToolbar, SelectionToolbar, type GridActions, type GridPreferences } from "./GridToolbar";
+import { displayDate, favoriteOf } from "./libraryUtils";
 import { gridLayout, observeGridWidth } from "./gridLayout";
 
 const PAGE_SIZE = 120;
 
 interface PhotoGridProps {
-  grouped: boolean;
+  comparing: boolean;
+  setComparing: (on: boolean) => void;
+  controls: GridPreferences;
+  actions: GridActions;
+  refined: boolean;
+  onClear: () => void;
+  onLibrary: () => void;
   onChange: () => void;
   baseUrl: string;
   filter: PhotoFilter;
-  sort: "date_desc" | "date_asc";
   search: string;
   refreshKey: number;
   onAddFolder: () => void;
@@ -56,16 +67,17 @@ interface PhotoGridProps {
 }
 
 export function PhotoGrid({
-  grouped,
+  comparing, setComparing,
+  controls, actions, refined, onClear, onLibrary,
   onChange,
   baseUrl,
   filter,
-  sort,
   search,
   refreshKey,
   onAddFolder,
   onSelectPhoto,
 }: PhotoGridProps) {
+  const { grouped, sort, density } = controls;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState(900);
   const [total, setTotal] = useState<number>(0);
@@ -80,18 +92,9 @@ export function PhotoGrid({
   useEffect(() => {
     setOnly(false);
   }, [filter, grouped]);
-  useEffect(() => {
-    if (!grouped) return;
-    let active = true;
-    fetchPhotos(baseUrl, { filter, stacksOnly: true, sort, offset: 0, limit: 1 })
-      .then(res => { if (active) setCount(res.total); })
-      .catch(() => { if (active) setCount(0); });
-    return () => { active = false; };
-  }, [baseUrl, grouped, filter, sort, refreshKey]);
   const [saving, setSaving] = useState(false);
+  const [confirmCombine, setConfirmCombine] = useState(false);
   const [problem, setProblem] = useState("");
-  const [combineMode, setCombineMode] = useState(false);
-  const [combineIds, setCombineIds] = useState<number[]>([]);
   const [canUndoStack, setCanUndoStack] = useState(false);
   const [reviewSuggestions, setReviewSuggestions] = useState<StackReviewSuggestion[]>([]);
   const [reviewOpen, setReviewOpen] = useState(false);
@@ -104,8 +107,7 @@ export function PhotoGrid({
   useEffect(() => {
     setOpened(null);
     setProblem("");
-    setCombineMode(false);
-    setCombineIds([]);
+    setComparing(false);
     setCoverData(null);
     setCompareCoversOpen(false);
   }, [filter, search, grouped]);
@@ -220,13 +222,14 @@ export function PhotoGrid({
   }
 
   async function handleCombineSelected() {
+    const combineIds = Array.from(selection.selected.keys());
     if (combineIds.length < 2 || saving) return;
+    setConfirmCombine(false);
     setSaving(true);
     setProblem("");
     try {
       await mergePhotosIntoStack(baseUrl, { photoIds: combineIds, groupType: "similar_stack" });
-      setCombineMode(false);
-      setCombineIds([]);
+      selection.reset();
       onChange();
     } catch (err) {
       setProblem(err instanceof Error ? err.message : "Could not combine selected photos.");
@@ -276,7 +279,7 @@ export function PhotoGrid({
       scrollRef.current = null;
     };
   }, []);
-  const { columns: columnCount, tileSize, gap } = gridLayout(containerWidth);
+  const { columns: columnCount, tileSize, gap } = gridLayout(containerWidth, density);
   const rowCount = Math.ceil(total / columnCount);
 
   const loadPage = useCallback(
@@ -290,14 +293,14 @@ export function PhotoGrid({
       const promise = (async () => {
         try {
           const useSemanticSearch = Boolean(
-            search.trim() || filter.date_from || filter.date_to
+            search.trim() || filter.similar_to
           );
           const res = useSemanticSearch
             ? await searchPhotos(baseUrl, {
                 q: search,
                 offset: pageIndex * PAGE_SIZE,
                 limit: PAGE_SIZE,
-                sort: search.trim() ? "relevance" : sort,
+                sort: "relevance",
                 filter,
               })
             : await fetchPhotos(baseUrl, {
@@ -310,6 +313,9 @@ export function PhotoGrid({
               });
           if (activeKeyRef.current !== expectedKey || inFlight !== inFlightPromisesRef.current) return;
           setTotal(res.total);
+          if (!stackId && pageIndex === 0) {
+            setCount("stack_count" in res ? res.stack_count : 0);
+          }
           res.items.forEach((item, i) => {
             itemsRef.current.set(res.offset + i, item);
           });
@@ -398,6 +404,8 @@ export function PhotoGrid({
     [total, loadPage, queryKey]
   );
 
+  const selection = usePhotoSelection(queryKey, total, resolveAt, setProblem, actions.busy || saving || comparing);
+
   if (error || (stack && !initialLoading && total === 0)) {
     return <div role="alert" className="p-6 text-sm text-rose-300">
       {error || "Stack no longer available."} {stack && <button onClick={back}>Back to photos</button>}
@@ -418,79 +426,36 @@ export function PhotoGrid({
     if (stacksOnly) return <div className="p-6 text-sm text-zinc-400">
       No collapsed stacks here. <button className="text-indigo-300 underline" onClick={() => setOnly(false)}>Show all photos</button>
     </div>;
-    const hasFilter =
-      filter.folder_id != null ||
-      filter.person_id != null ||
-      filter.trip_id != null ||
-      Boolean(filter.category) ||
-      filter.scene_cluster_id != null ||
-      Boolean(filter.date_from) ||
-      Boolean(filter.date_to) ||
-      Boolean(search.trim());
-
-    return (
-      <div className="flex h-full flex-col items-center justify-center px-6 text-center">
-        <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-zinc-900 text-zinc-500 ring-1 ring-zinc-800">
-          <ImageOff className="h-7 w-7" />
-        </div>
-        <h2 className="text-base font-medium text-zinc-200">
-          {hasFilter ? "No matching photos" : "Your photo gallery is empty"}
-        </h2>
-        <p className="mt-1 max-w-sm text-xs text-zinc-500">
-          {hasFilter
-            ? "Try clearing the active search or filter."
-            : "Add a local folder to index photos, detect people, cluster trips, and organize scenes offline."}
-        </p>
-        {!hasFilter && (
-          <button
-            type="button"
-            onClick={onAddFolder}
-            className="mt-5 inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-indigo-500 cursor-pointer"
-          >
-            <FolderPlus className="h-4 w-4" />
-            Add Photo Folder
-          </button>
-        )}
-      </div>
-    );
+    return <EmptyGallery filter={filter} refined={refined} onClear={onClear} onLibrary={onLibrary} onAdd={onAddFolder}/>;
   }
 
   return (
     <div className="flex h-full flex-col">
-    {grouped && !stack && (count > 0 || stacksOnly || reviewSuggestions.length > 0 || canUndoStack || combineMode) &&
-      <div className="flex flex-wrap items-center gap-2.5 px-6 pt-4 text-xs text-zinc-400">
-        {count > 0 || stacksOnly ? (
-          <button type="button" aria-pressed={stacksOnly} onClick={() => setOnly(v => !v)}
-            className="inline-flex items-center gap-2 rounded-full bg-zinc-800 px-3 py-1.5 text-zinc-200 hover:bg-zinc-700 aria-pressed:bg-indigo-600 cursor-pointer">
-            <Layers size={14} /> {stacksOnly ? "Show all photos" : count + (count === 1 ? " stack" : " stacks")}
-          </button>
-        ) : null}
-        <button
-          type="button"
-          onClick={() => {
-            setCombineMode((v) => !v);
-            setCombineIds([]);
-          }}
-          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 cursor-pointer ${
-            combineMode
-              ? "border-indigo-500 bg-indigo-600/20 text-indigo-200"
-              : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
-          }`}
-        >
-          <GitMerge size={13} />
-          {combineMode ? "Cancel combine" : "Combine photos"}
-        </button>
-        {combineMode && combineIds.length >= 2 && (
-          <button
-            type="button"
-            disabled={saving}
-            onClick={() => void handleCombineSelected()}
-            className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500 cursor-pointer"
-          >
-            <Check size={13} />
-            Combine {combineIds.length} selected
-          </button>
-        )}
+    {confirmCombine && selection.enabled && <Dialog title="Combine into one stack?" busy={saving}
+      onClose={() => setConfirmCombine(false)}>
+      <p className="text-sm leading-relaxed text-zinc-300">
+        This groups the {selection.selected.size} selected items and all photos in their existing stacks.
+        You can undo this from the gallery.
+      </p>
+      <div className="mt-5 flex justify-end gap-2">
+        <button className="surface-btn" onClick={() => setConfirmCombine(false)}>Cancel</button>
+        <button className="primary-btn" onClick={() => void handleCombineSelected()}>Combine into stack</button>
+      </div>
+    </Dialog>}
+    {comparing && selection.enabled && <ComparePhotos baseUrl={baseUrl} photos={Array.from(selection.selected.values())}
+      overrides={actions.favoriteOverrides} onFavorite={actions.onFavorite} busy={actions.busy}
+      onClose={() => setComparing(false)}/>}
+    {selection.enabled ? <SelectionToolbar actions={actions} selected={selection.selected} total={total}
+      pending={selection.pending || saving} covers={grouped && !stack && count > 0}
+      onClose={() => { setProblem(""); selection.reset(); }} onAll={selection.all} onCompare={() => setComparing(true)}
+      onCombine={grouped && !stack ? () => setConfirmCombine(true) : undefined}/>
+      : <GridToolbar controls={controls} total={total} ranked={!!(search || filter.similar_to)}
+        insideStack={!!stack} onStart={selection.start} stackCount={count} only={stacksOnly} onOnly={() => setOnly(v => !v)}/>}
+    {problem && <div role="alert" className="flex items-center gap-2 px-6 pb-2 text-xs text-rose-300">
+      {problem}<button type="button" onClick={() => setProblem("")} title="Dismiss"><X size={14}/></button>
+    </div>}
+    {grouped && !stack && !selection.enabled && (reviewSuggestions.length > 0 || canUndoStack) &&
+      <div className="flex flex-wrap items-center gap-2.5 px-6 pb-2 text-xs text-zinc-400">
         {reviewSuggestions.length > 0 && (
           <button
             type="button"
@@ -512,16 +477,9 @@ export function PhotoGrid({
             Undo stack edit
           </button>
         )}
-        {!combineMode && (count > 0 || stacksOnly) && (
-          <span>{stacksOnly ? "Showing stacks only" : "Open a numbered photo to see every shot"}</span>
-        )}
-        {combineMode && (
-          <span className="text-indigo-300">Select 2 or more photos to combine into one stack</span>
-        )}
-        {problem && <span role="alert" className="text-rose-300">{problem}</span>}
       </div>}
-    {grouped && !stack && reviewOpen && reviewSuggestions.length > 0 && (
-      <div className="mx-6 mt-3 rounded-xl border border-amber-500/30 bg-zinc-900/90 p-3 text-xs">
+    {grouped && !stack && !selection.enabled && reviewOpen && reviewSuggestions.length > 0 && (
+      <div className="mx-6 my-2 max-h-[32vh] shrink-0 overflow-y-auto rounded-xl border border-amber-500/30 bg-zinc-900/90 p-3 text-xs">
         <div className="mb-2 flex items-center justify-between">
           <span className="font-medium text-amber-200">
             Uncertain stack suggestions (kept ungrouped until confirmed)
@@ -554,7 +512,7 @@ export function PhotoGrid({
         </div>
       </div>
     )}
-    {stack && <div className="flex flex-wrap items-center gap-3 border-b border-zinc-800 px-6 py-3 text-sm">
+    {stack && !selection.enabled && <div className="flex flex-wrap items-center gap-3 border-b border-zinc-800 px-6 py-3 text-sm">
       <button onClick={back} className="flex items-center gap-2 text-indigo-300 hover:text-white cursor-pointer">
         <ArrowLeft size={16}/> Photos
       </button>
@@ -565,7 +523,6 @@ export function PhotoGrid({
           {stack.stack_reason}
         </span>
       )}
-      <span role="alert" className="text-rose-300">{problem}</span>
       <div className="ml-auto flex flex-wrap items-center gap-2">
         {coverData && coverData.items.length > 0 && (
           <button
@@ -602,8 +559,8 @@ export function PhotoGrid({
         </button>
       </div>
     </div>}
-    {stack && compareCoversOpen && coverData && (
-      <div className="mx-6 mt-3 rounded-xl border border-indigo-500/30 bg-zinc-900/90 p-3 text-xs">
+    {stack && !selection.enabled && compareCoversOpen && coverData && (
+      <div className="mx-6 my-2 max-h-[32vh] shrink-0 overflow-y-auto rounded-xl border border-indigo-500/30 bg-zinc-900/90 p-3 text-xs">
         <div className="mb-2 flex items-center justify-between text-zinc-300">
           <span className="font-medium">
             Cover quality comparison ({coverData.scorer_version})
@@ -667,7 +624,7 @@ export function PhotoGrid({
         </div>
       </div>
     )}
-    <div ref={observeGrid} className="min-h-0 flex-1 w-full overflow-y-auto px-6 py-5">
+    <div ref={observeGrid} className="gallery-scroll min-h-0 flex-1 w-full overflow-y-auto px-6 pb-5 pt-1">
       <div
         className="relative w-full"
         style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
@@ -701,50 +658,59 @@ export function PhotoGrid({
                 }
 
                 const isStack = !stack && photo.stack_id && (photo.stack_size ?? 0) > 1;
-                const isCombinedSelected = combineMode && combineIds.includes(photo.id);
+                const selected = selection.selected.has(photo.id);
+                const favorite = favoriteOf(photo, actions.favoriteOverrides);
+                const compactStack = Boolean(stack && tileSize < 205);
                 return (
-                  <div key={photo.id} className="relative">
+                  <div key={photo.id} className="photo-tile" data-selected={selected} data-selecting={selection.enabled}>
                   <button
                     type="button"
-                    onClick={() => {
-                      if (combineMode && !stack) {
-                        setCombineIds((prev) =>
-                          prev.includes(photo.id)
-                            ? prev.filter((id) => id !== photo.id)
-                            : [...prev, photo.id]
-                        );
-                        return;
-                      }
-                      if (isStack && !photo.expanded) {
+                    aria-pressed={selection.enabled ? selected : undefined}
+                    aria-label={photo.file_name}
+                    className="tile-photo"
+                    onClick={event => {
+                      if (selection.enabled || event.ctrlKey || event.metaKey || event.shiftKey) {
+                        selection.toggle(photo, itemIdx, event.shiftKey);
+                      } else if (isStack && !photo.expanded) {
                         returnTop.current = scrollRef.current?.scrollTop ?? 0;
                         setOpened(photo);
                       } else onSelectPhoto(photo, itemIdx, total, resolveAt);
                     }}
                     style={{ height: `${tileSize}px` }}
-                    className={`group relative w-full overflow-hidden rounded-xl bg-zinc-900 ring-1 transition focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer ${
-                      isCombinedSelected
-                        ? "ring-2 ring-indigo-400"
-                        : "ring-zinc-800/80 hover:ring-indigo-400/60"
-                    }`}
                   >
                     <img
                       src={`${baseUrl}${photo.thumbnail_url}`}
                       alt={photo.file_name}
                       loading="lazy"
                       decoding="async"
-                      className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.04]"
+                      draggable={false}
+                      onError={e => { e.currentTarget.hidden = true; }}
+                      onLoad={e => { e.currentTarget.hidden = false; }}
                     />
-                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent opacity-0 transition group-hover:opacity-100" />
-                    <div className="pointer-events-none absolute inset-x-2 bottom-2 flex items-center justify-between gap-1 opacity-0 transition group-hover:opacity-100">
-                      <span className="truncate text-[11px] font-medium text-zinc-100">
-                        {photo.scene_category || photo.file_name}
-                      </span>
-                      {photo.gps_lat != null && (
-                        <MapPin className="h-3.5 w-3.5 shrink-0 text-sky-300" />
-                      )}
-                    </div>
+                    <span className="tile-fallback"><ImageOff size={22}/><span>Preview unavailable</span></span>
+                    <span className="tile-caption" aria-hidden="true">
+                      <span>{photo.file_name}</span>
+                      <small>{displayDate(photo.effective_at)}{photo.gps_lat != null && <MapPin size={12}/>}</small>
+                    </span>
                   </button>
-                  {isStack && <button type="button"
+                  <button type="button" title={selected ? "Deselect photo" : isStack ? "Select cover photo" : "Select photo"}
+                    aria-label={`${selected ? "Deselect" : "Select"} ${photo.file_name}`} aria-pressed={selected}
+                    className="tile-check tile-action" disabled={selection.pending || actions.busy}
+                    onClick={event => selection.toggle(photo, itemIdx, event.shiftKey)}>
+                    {selected && <Check size={15} strokeWidth={3}/>}
+                  </button>
+                  {!selection.enabled && <>
+                    <button type="button" className="tile-heart tile-action" aria-pressed={favorite}
+                      aria-label={`${favorite ? "Unfavorite" : "Favorite"} ${photo.file_name}`}
+                      title={favorite ? "Remove from favorites" : "Add to favorites"} disabled={actions.busy}
+                      onClick={() => void actions.onFavorite([photo.id], !favorite)}>
+                      <Heart size={16} fill={favorite ? "currentColor" : "none"}/>
+                    </button>
+                    <button type="button" className="tile-similar tile-action" title="Find similar photos"
+                      aria-label={`Find photos similar to ${photo.file_name}`}
+                      onClick={() => actions.onSimilar(photo)}><ScanSearch size={16}/></button>
+                  </>}
+                  {isStack && !selection.enabled && <button type="button"
                     aria-label={photo.expanded ? "Manage separated photos" : "Open stack of " + photo.stack_size + " photos"}
                     onClick={() => {
                       returnTop.current = scrollRef.current?.scrollTop ?? 0;
@@ -753,14 +719,14 @@ export function PhotoGrid({
                     className="absolute right-2 top-2 flex items-center gap-1.5 rounded-lg bg-black/75 px-2 py-1 text-xs font-semibold text-white ring-1 ring-white/20 hover:bg-indigo-600 cursor-pointer">
                     <Layers size={14}/> {photo.expanded ? "Regroup" : photo.stack_size}
                   </button>}
-                  {stack && (() => {
+                  {stack && !selection.enabled && (() => {
                     const cInfo = coverByPhotoId.get(photo.id);
                     const isPinned = cInfo?.is_pinned_cover ?? false;
                     const isRec = cInfo?.is_recommended_cover ?? false;
                     const isCurrentCover = itemIdx === 0;
                     return (
                       <>
-                        <div className="absolute top-2 right-2 flex items-center gap-1">
+                        <div className={`absolute top-2 right-2 flex items-end gap-1 ${compactStack ? "flex-col" : ""}`}>
                           <button
                             type="button"
                             disabled={saving || isPinned || (isCurrentCover && !coverData?.has_manual_override)}
@@ -785,7 +751,7 @@ export function PhotoGrid({
                             Remove
                           </button>
                         </div>
-                        {cInfo && (
+                        {cInfo && !compactStack && (
                           <div className="pointer-events-none absolute inset-x-2 top-11 flex flex-wrap items-center gap-1">
                             {isRec && (
                               <span className="rounded bg-indigo-600/90 px-1.5 py-0.5 text-[10px] font-medium text-white">

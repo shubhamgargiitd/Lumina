@@ -139,17 +139,14 @@ fn spawn_backend(app: &tauri::AppHandle) -> Result<BackendProcess, String> {
             .spawn()
             .map_err(|e| format!("Failed to spawn Python backend from .venv: {e}"))?
     } else {
+        let models = app.path().resource_dir().map_err(|e| e.to_string())?.join("models");
         app.shell()
             .sidecar("gallery-backend")
             .map_err(|e| format!("Failed to prepare gallery-backend sidecar: {e}"))?
-            .env(
-                "GALLERY_MODELS_DIR",
-                app.path()
-                    .resource_dir()
-                    .map_err(|e| e.to_string())?
-                    .join("models"),
-            )
+            .env("GALLERY_MODELS_DIR", &models)
+            .env("GALLERY_GROUPING_WEIGHTS", models.join("grouping/weights"))
             .env("HF_HUB_OFFLINE", "1")
+            .env("NO_ALBUMENTATIONS_UPDATE", "1")
             .args([
                 "--host",
                 "127.0.0.1",

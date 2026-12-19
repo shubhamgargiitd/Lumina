@@ -4,13 +4,16 @@ import logging
 import os
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+import heapq
 
 import numpy as np
-import torch
+if TYPE_CHECKING:
+    import torch
 
 from backend.config import AppConfig, ScenesConfig
-from backend.db import Database, blob_to_vector
+from backend.db import Database
+from backend.photo_filters import LibraryFilters, photo_predicates
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +22,8 @@ _DEFAULT_CLIP_CACHE: Dict[str, Any] = {}
 
 
 def _select_device(prefer_gpu: bool) -> torch.device:
+    import torch
+
     if prefer_gpu and torch.cuda.is_available():
         return torch.device("cuda")
     return torch.device("cpu")
@@ -30,6 +35,8 @@ def _get_or_load_text_encoder(
     prefer_gpu: bool,
     cache: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Any, Any, torch.device]:
+    import torch
+
     target_cache = cache if cache is not None else _DEFAULT_CLIP_CACHE
     key = (scenes_cfg.model_name, scenes_cfg.pretrained, prefer_gpu)
 
@@ -73,6 +80,8 @@ def encode_text_query(
     data_dir: Path,
     cache: Optional[Dict[str, Any]] = None,
 ) -> np.ndarray:
+    import torch
+
     models_dir = Path(os.environ.get("GALLERY_MODELS_DIR", data_dir / "models"))
     model, tokenizer, device = _get_or_load_text_encoder(
         config.scenes,
@@ -96,76 +105,48 @@ def encode_text_query(
     return vec
 
 
-def _build_filter_sql(
-    person_id: Optional[int] = None,
-    trip_id: Optional[int] = None,
-    category: Optional[str] = None,
-    scene_cluster_id: Optional[int] = None,
-    folder_id: Optional[int] = None,
-    date_from: Optional[str] = None,
-    date_to: Optional[str] = None,
-) -> Tuple[str, List[Any]]:
-    clauses: List[str] = ["p.ingest_status = 'indexed'"]
-    params: List[Any] = []
+def _ranked_page(conn, where: str, params, query, sort: str, offset: int, limit: int, similar: bool):
+    """Stream the vectors in bounded blocks. Keep metadata only for the requested page."""
+    rows = conn.execute(
+        f"SELECT p.id, p.effective_at, p.clip_embedding FROM photos p "
+        f"WHERE {where} AND p.clip_embedding IS NOT NULL", params,
+    )
+    total = 0
 
-    if person_id is not None:
-        clauses.append(
-            "EXISTS (SELECT 1 FROM faces f WHERE f.photo_id = p.id AND f.person_cluster_id = ?)"
-        )
-        params.append(person_id)
+    def scores():
+        nonlocal total
+        while batch := rows.fetchmany(2048):
+            valid = [r for r in batch if len(r[2]) == query.nbytes]
+            if not valid:
+                continue
+            matrix = np.frombuffer(b"".join(r[2] for r in valid), dtype=np.float32).reshape(len(valid), -1)
+            sq_norms = np.einsum("ij,ij->i", matrix, matrix)
+            dots = matrix @ query
+            with np.errstate(divide="ignore", invalid="ignore"):
+                values = dots / np.sqrt(sq_norms)
+            for i in np.flatnonzero(np.isfinite(values) & (sq_norms > 0.0)):
+                total += 1
+                yield float(values[i]), valid[i][1], valid[i][0]
 
-    if trip_id is not None:
-        clauses.append("p.trip_cluster_id = ?")
-        params.append(trip_id)
-
-    if category is not None and category.strip():
-        cat = category.strip()
-        clauses.append(
-            "(p.scene_category = ? OR EXISTS (SELECT 1 FROM photo_categories pc WHERE pc.photo_id = p.id AND pc.category_name = ?))"
-        )
-        params.extend([cat, cat])
-
-    if scene_cluster_id is not None:
-        clauses.append("p.scene_cluster_id = ?")
-        params.append(scene_cluster_id)
-
-    if folder_id is not None:
-        clauses.append("p.folder_id = ?")
-        params.append(folder_id)
-
-    if date_from is not None and date_from.strip():
-        clauses.append("p.effective_at >= ?")
-        params.append(date_from.strip())
-
-    if date_to is not None and date_to.strip():
-        dt_to = date_to.strip()
-        if len(dt_to) == 10:
-            dt_to = f"{dt_to}T23:59:59.999999"
-        clauses.append("p.effective_at <= ?")
-        params.append(dt_to)
-
-    return " AND ".join(clauses), params
-
-
-def _row_to_summary(row: Any, score: Optional[float] = None) -> Dict[str, Any]:
-    item: Dict[str, Any] = {
-        "id": row["id"],
-        "folder_id": row["folder_id"],
-        "file_name": row["file_name"],
-        "width": row["width"],
-        "height": row["height"],
-        "taken_at": row["taken_at"],
-        "effective_at": row["effective_at"],
-        "gps_lat": row["gps_lat"],
-        "gps_lon": row["gps_lon"],
-        "trip_cluster_id": row["trip_cluster_id"],
-        "scene_cluster_id": row["scene_cluster_id"],
-        "scene_category": row["scene_category"],
-        "thumbnail_url": f"/api/media/thumb/{row['id']}",
-    }
-    if score is not None:
-        item["score"] = float(score)
-    return item
+    # The image-based view is a short list of nearest neighbors, not every photo with a vector.
+    size = min(60, offset + limit) if similar else offset + limit
+    if sort in ("date_asc", "date_desc") and not similar:
+        rank = heapq.nsmallest if sort == "date_asc" else heapq.nlargest
+        page = rank(size, scores(), key=lambda r: (r[1], r[2]))[offset:]
+    else:
+        page = heapq.nlargest(size, scores())[offset:]
+    if similar:
+        total = min(60, total)
+    if not page:
+        return [], total
+    placeholders = ",".join("?" for _ in page)
+    summaries = conn.execute(f"""
+        SELECT id, folder_id, file_name, width, height, taken_at, effective_at, gps_lat, gps_lon,
+               trip_cluster_id, scene_cluster_id, scene_category, favorite
+        FROM photos WHERE id IN ({placeholders})
+    """, [r[2] for r in page])
+    by_id = {r["id"]: dict(r) for r in summaries}
+    return [dict(by_id[pid], score=score) for score, _, pid in page if pid in by_id], total
 
 
 def search_photos(
@@ -186,97 +167,41 @@ def search_photos(
     data_dir: Optional[Path] = None,
     model_cache: Optional[Dict[str, Any]] = None,
     query_vector: Optional[np.ndarray] = None,
+    library: LibraryFilters | None = None,
+    similar_to: int | None = None,
 ) -> Dict[str, Any]:
-    where_sql, params = _build_filter_sql(
-        person_id=person_id,
-        trip_id=trip_id,
-        category=category,
-        scene_cluster_id=scene_cluster_id,
-        folder_id=folder_id,
-        date_from=date_from,
-        date_to=date_to,
-    )
-
+    filters = dict(person_id=person_id, trip_id=trip_id, category=category,
+                   scene_cluster_id=scene_cluster_id, folder_id=folder_id,
+                   date_from=date_from, date_to=date_to, library=library)
     clean_q = q.strip() if q else ""
-    if clean_q or query_vector is not None:
+    if not clean_q and query_vector is None:
+        items, total = db.query_photos(offset=offset, limit=limit, sort=sort, **filters)
+    else:
         if query_vector is None:
             if config is None or data_dir is None:
                 raise ValueError("config and data_dir are required when encoding text query")
             query_vector = encode_text_query(clean_q, config, data_dir, cache=model_cache)
-
-        q_vec = np.asarray(query_vector, dtype=np.float32).reshape(-1)
-        q_norm = float(np.linalg.norm(q_vec))
-        if q_norm > 0.0:
-            q_vec = q_vec / q_norm
-
+        vec = np.asarray(query_vector, dtype=np.float32).reshape(-1)
+        norm = np.linalg.norm(vec)
+        if not np.isfinite(norm) or norm <= 0:
+            raise ValueError("Invalid search vector")
+        clauses, params = photo_predicates(**filters)
+        if similar_to is not None:
+            clauses.append("p.id<>?")
+            params.append(similar_to)
         conn = db.get_conn()
-        rows = conn.execute(
-                f"""
-                SELECT p.id, p.folder_id, p.file_name, p.width, p.height,
-                       p.taken_at, p.effective_at, p.gps_lat, p.gps_lon,
-                       p.trip_cluster_id, p.scene_cluster_id, p.scene_category,
-                       p.clip_embedding
-                FROM photos p
-                WHERE {where_sql} AND p.clip_embedding IS NOT NULL
-                """,
-                params,
-            ).fetchall()
+        # Keep ranking and page lookup on the same WAL snapshot during a background scan.
+        own_snapshot = not conn.in_transaction
+        if own_snapshot:
+            conn.execute("BEGIN")
+        try:
+            items, total = _ranked_page(conn, " AND ".join(clauses), params, vec / norm,
+                                        sort, offset, limit, similar_to is not None)
+        finally:
+            if own_snapshot:
+                conn.rollback()
 
-        scored: List[Tuple[float, Any]] = []
-        for row in rows:
-            vec = blob_to_vector(row["clip_embedding"])
-            if vec.shape[0] != q_vec.shape[0]:
-                continue
-            v_norm = float(np.linalg.norm(vec))
-            if v_norm > 0.0:
-                vec = vec / v_norm
-            sim = float(np.dot(q_vec, vec))
-            scored.append((sim, row))
-
-        if sort == "date_desc":
-            scored.sort(key=lambda x: (x[1]["effective_at"], x[1]["id"]), reverse=True)
-        elif sort == "date_asc":
-            scored.sort(key=lambda x: (x[1]["effective_at"], x[1]["id"]))
-        else:
-            scored.sort(key=lambda x: (x[0], x[1]["effective_at"], x[1]["id"]), reverse=True)
-
-        total = len(scored)
-        page = scored[offset : offset + limit]
-        items = [_row_to_summary(row, score=sim) for sim, row in page]
-        return {
-            "items": items,
-            "total": total,
-            "offset": offset,
-            "limit": limit,
-            "query": clean_q or None,
-        }
-
-    order_sql = "p.effective_at ASC, p.id ASC" if sort == "date_asc" else "p.effective_at DESC, p.id DESC"
-    conn = db.get_conn()
-    total_row = conn.execute(
-        f"SELECT COUNT(*) AS cnt FROM photos p WHERE {where_sql}",
-        params,
-    ).fetchone()
-    total = int(total_row["cnt"]) if total_row else 0
-
-    rows = conn.execute(
-        f"""
-        SELECT p.id, p.folder_id, p.file_name, p.width, p.height,
-               p.taken_at, p.effective_at, p.gps_lat, p.gps_lon,
-               p.trip_cluster_id, p.scene_cluster_id, p.scene_category
-        FROM photos p
-        WHERE {where_sql}
-        ORDER BY {order_sql}
-        LIMIT ? OFFSET ?
-        """,
-        [*params, limit, offset],
-    ).fetchall()
-
-    items = [_row_to_summary(row) for row in rows]
-    return {
-        "items": items,
-        "total": total,
-        "offset": offset,
-        "limit": limit,
-        "query": None,
-    }
+    for item in items:
+        item["favorite"] = bool(item["favorite"])
+        item["thumbnail_url"] = f"/api/media/thumb/{item['id']}"
+    return {"items": items, "total": total, "offset": offset, "limit": limit, "query": clean_q or None}

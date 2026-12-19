@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
+from backend import __version__
+
 
 class ProgressStats(BaseModel):
     new_photos: int = 0
@@ -26,7 +28,7 @@ class ProgressEvent(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str = "ok"
-    version: str = "0.1.0"
+    version: str = __version__
     db_ready: bool = True
     gpu_available: bool = False
     device_name: str = "CPU"
@@ -76,6 +78,7 @@ class FolderCreateResponse(BaseModel):
 
 
 class PhotoSummary(BaseModel):
+    favorite: bool = False
     stack_id: Optional[str] = None
     stack_kind: Optional[str] = None
     stack_reason: Optional[str] = None
@@ -99,6 +102,7 @@ class PhotoSummary(BaseModel):
 class PhotoListResponse(BaseModel):
     items: List[PhotoSummary]
     total: int
+    stack_count: int = 0
     offset: int
     limit: int
 
@@ -120,6 +124,7 @@ class CategoryScoreOut(BaseModel):
 
 
 class PhotoDetail(BaseModel):
+    favorite: bool = False
     id: int
     folder_id: int
     folder_path: str

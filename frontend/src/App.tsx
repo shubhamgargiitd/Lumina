@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowUpDown, Layers, Search, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, CheckCircle2, Undo2, X } from "lucide-react";
 import {
   addFolder,
   deleteFolder,
@@ -21,9 +21,14 @@ import type {
   PeopleListResponse,
   PhotoFilter,
   PhotoSummary,
+  SearchMode,
   StatsResponse,
   TripCluster,
 } from "./api/types";
+import { GalleryHeader } from "./components/GalleryHeader";
+import { AlbumDialog, RemoveFolderDialog } from "./components/LibraryDialogs";
+import { canGroupPhotos, favoriteOf, filterTags, readDensity } from "./components/libraryUtils";
+import { useLibrary } from "./hooks/useLibrary";
 import { CategoriesView } from "./components/CategoriesView";
 import { DuplicatesView } from "./components/DuplicatesView";
 import { LightboxModal } from "./components/LightboxModal";
@@ -38,7 +43,7 @@ import { useBackendStatus } from "./hooks/useBackendStatus";
 import { useProgressSSE } from "./hooks/useProgressSSE";
 
 interface LightboxState {
-  photoId: number;
+  photo: PhotoSummary;
   index: number;
   total: number;
   resolveAt: (index: number) => Promise<PhotoSummary | null>;
@@ -62,6 +67,14 @@ export function App() {
 
   const [activeTab, setActiveTab] = useState<NavTab>("photos");
   const [filter, setFilter] = useState<PhotoFilter>({});
+  const [searchMode, setSearchMode] = useState<SearchMode>("description");
+  const [density, setDensity] = useState(readDensity);
+  const [refinements, setRefinements] = useState<PhotoFilter>({});
+  const [similar, setSimilar] = useState<PhotoSummary | null>(null);
+  const [similarFilters, setSimilarFilters] = useState<PhotoFilter>({});
+  const [removeFolder, setRemoveFolder] = useState<FolderItem | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const [comparing, setComparing] = useState(false);
   const [sort, setSort] = useState<"date_desc" | "date_asc">("date_desc");
   const [searchInput, setSearchInput] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
@@ -81,13 +94,50 @@ export function App() {
   const [toastError, setToastError] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
 
+  const activeFilters = similar ? similarFilters : refinements;
+  const setFilters = similar ? setSimilarFilters : setRefinements;
+  const query = !similar && searchMode === "description" ? searchQuery.trim() : "";
+  const galleryFilter = useMemo<PhotoFilter>(() => {
+    if (similar) return { similar_to: similar.id, ...similarFilters };
+    const filename = searchMode === "filename" ? searchQuery.trim() : "";
+    return { ...filter, ...refinements, ...(filename ? { filename } : {}) };
+  }, [similar, similarFilters, filter, refinements, searchMode, searchQuery]);
+
+  const clearSearch = useCallback(() => {
+    setSearchInput("");
+    setSearchQuery("");
+    setRefinements({});
+  }, []);
+
+  const navigate = useCallback((tab: NavTab, scope: PhotoFilter = {}) => {
+    setActiveTab(tab);
+    setFilter(scope);
+    clearSearch();
+    setSimilar(null);
+    setSimilarFilters({});
+  }, [clearSearch]);
+
+  // Keep the grid's page resolver stable until the viewer or comparison closes.
+  const [gridRevision, setGridRevision] = useState(0);
+  useEffect(() => {
+    if (!lightbox && !comparing) setGridRevision(refreshKey);
+  }, [lightbox, comparing, refreshKey]);
+
+  const organizer = useLibrary(baseUrl, isReady, refreshKey, target => {
+    if (target === "favorites" ? galleryFilter.favorite : galleryFilter.unfiled || galleryFilter.album_id === target.id) {
+      setRefreshKey(v => v + 1);
+    }
+  }, albumId => navigate("photos", albumId == null ? {} : { album_id: albumId }));
+  const album = organizer.library.albums.find(a => a.id === filter.album_id);
+
   // Debounce search input
   useEffect(() => {
-    const t = window.setTimeout(() => setSearchQuery(searchInput), 220);
+    if (!searchInput.trim()) { setSearchQuery(""); return; }
+    const t = window.setTimeout(() => setSearchQuery(searchInput), 280);
     return () => window.clearTimeout(t);
   }, [searchInput]);
 
-  const refreshAll = useCallback(async () => {
+  const refreshAll = useCallback(async (refreshGrid = true) => {
     if (!baseUrl || !isReady) return;
     setClustersLoading(true);
     try {
@@ -115,7 +165,18 @@ export function App() {
         }
         return prev;
       });
-      setRefreshKey((k) => k + 1);
+      const validPersonIds = new Set(ppl.items.map((p) => p.id));
+      setRefinements((prev) => {
+        if (prev.person_id == null || validPersonIds.has(prev.person_id)) return prev;
+        const { person_id: _pid, ...rest } = prev;
+        return rest;
+      });
+      setSimilarFilters((prev) => {
+        if (prev.person_id == null || validPersonIds.has(prev.person_id)) return prev;
+        const { person_id: _pid, ...rest } = prev;
+        return rest;
+      });
+      if (refreshGrid) setRefreshKey((k) => k + 1);
     } catch (err) {
       setToastError(err instanceof Error ? err.message : "Failed to refresh gallery");
     } finally {
@@ -125,7 +186,8 @@ export function App() {
 
   useEffect(() => {
     if (isReady) {
-      void refreshAll();
+      // PhotoGrid and useLibrary already request their own initial pages.
+      void refreshAll(false);
     }
   }, [isReady, refreshAll]);
 
@@ -133,8 +195,7 @@ export function App() {
   useEffect(() => {
     if (["grouping", "faces", "error"].includes(progress?.stage ?? "")) void refreshAll();
   }, [progress?.stage, refreshAll]);
-  const canGroup = !searchQuery.trim() && !filter.date_from && !filter.date_to &&
-    filter.person_id == null && filter.trip_id == null && !filter.category && filter.scene_cluster_id == null;
+  const canGroup = canGroupPhotos(galleryFilter, query);
 
   // Clear toast automatically
   useEffect(() => {
@@ -174,16 +235,18 @@ export function App() {
     async (folderId: number) => {
       if (!baseUrl) return;
       try {
+        setRemoving(true);
         await deleteFolder(baseUrl, folderId);
-        if (filter.folder_id === folderId) {
-          setFilter({});
-        }
+        if (filter.folder_id === folderId) navigate("photos");
         await refreshAll();
       } catch (err) {
         setToastError(err instanceof Error ? err.message : "Failed to remove folder");
+      } finally {
+        setRemoving(false);
+        setRemoveFolder(null);
       }
     },
-    [baseUrl, filter.folder_id, refreshAll]
+    [baseUrl, filter.folder_id, refreshAll, navigate]
   );
 
   const handleRenamePerson = useCallback(
@@ -217,15 +280,7 @@ export function App() {
       try {
         const nextPhoto = await lightbox.resolveAt(nextIndex);
         if (nextPhoto) {
-          setLightbox((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  photoId: nextPhoto.id,
-                  index: nextIndex,
-                }
-              : null
-          );
+          setLightbox(prev => prev === lightbox ? { ...prev, photo: nextPhoto, index: nextIndex } : prev);
         }
       } finally {
         lightboxNavLock.current = false;
@@ -238,147 +293,35 @@ export function App() {
     return <SplashScreen attempts={attempts} baseUrl={baseUrl} phase={phase} error={error} timedOut={timedOut} />;
   }
 
-  const hasSubFilter =
-    filter.folder_id != null ||
-    filter.person_id != null ||
-    filter.trip_id != null ||
-    Boolean(filter.category) ||
-    filter.scene_cluster_id != null ||
-    Boolean(filter.date_from) ||
-    Boolean(filter.date_to);
-
-  const headerTitle = hasSubFilter
-    ? filter.label || "Filtered Photos"
-    : activeTab === "photos"
-    ? "All Photos"
-    : activeTab === "people"
-    ? "People"
-    : activeTab === "trips"
-    ? "Trips & Locations"
-    : activeTab === "duplicates"
-    ? "Near-Duplicates"
-    : "Categories & Themes";
+  const titles: Record<NavTab, string> = {
+    photos: similar ? "Similar photos" : album?.name || (filter.favorite ? "Favorites" : filter.label || "All Photos"),
+    people: "People", trips: "Trips & Locations", duplicates: "Near-Duplicates", categories: "Categories & Themes",
+  };
+  const title = titles[activeTab];
+  const favorite = lightbox ? favoriteOf(lightbox.photo, organizer.overrides) : false;
+  const blocked = !!(settingsOpen || lightbox || comparing || removeFolder || organizer.dialog);
 
   return (
-    <div className="flex h-full w-full bg-zinc-950 text-zinc-100">
-      <Sidebar
-        activeTab={activeTab}
-        onSelectTab={(tab) => {
-          setActiveTab(tab);
-          setFilter({});
-        }}
-        stats={stats}
-        health={health}
-        folders={folders}
-        onAddFolder={() => void handleAddFolder()}
-        onRescanFolder={(id) => void handleRescanFolder(id)}
-        onDeleteFolder={(id) => void handleDeleteFolder(id)}
-        onSelectFolder={(folder) => {
-          setActiveTab("photos");
-          setFilter({
-            folder_id: folder.id,
-            label: folder.path.split(/[\\/]/).filter(Boolean).pop() || folder.path,
-          });
-        }}
-        activeFolderId={filter.folder_id}
-        onOpenSettings={() => setSettingsOpen(true)}
-      />
+    <div className="lumina-shell flex h-full w-full text-zinc-100">
+      <Sidebar baseUrl={baseUrl} activeTab={activeTab} scope={filter} onSelectTab={navigate}
+        stats={stats} health={health} library={organizer.library} folders={folders}
+        onAddFolder={() => void handleAddFolder()} onRescanFolder={id => void handleRescanFolder(id)}
+        onDeleteFolder={setRemoveFolder} onCreateAlbum={() => organizer.showDialog({ action: "create", ids: [] })}
+        onSelectAlbum={a => navigate("photos", { album_id: a.id })} onOpenSettings={() => setSettingsOpen(true)}/>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top bar */}
-        <header className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/80 px-6 py-2 backdrop-blur">
-          <div className="flex min-w-0 items-center gap-3">
-            {hasSubFilter && (
-              <button
-                type="button"
-                onClick={() => setFilter({})}
-                className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800 hover:text-white cursor-pointer"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                Clear
-              </button>
-            )}
-            <h2 className="truncate text-base font-semibold tracking-tight text-white">
-              {headerTitle}
-            </h2>
-          </div>
-
-          {activeTab === "photos" && (
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="hidden 2xl:flex items-center gap-1 rounded-lg border border-zinc-800/80 bg-zinc-900/60 p-0.5 text-[11px]">
-                {(["people", "trips", "categories", "duplicates"] as const).map((tab) => (
-                  <button
-                    key={tab}
-                    type="button"
-                    onClick={() => setActiveTab(tab)}
-                    className="rounded-md px-2 py-1 capitalize text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
-                  >
-                    {tab}
-                  </button>
-                ))}
-              </div>
-
-              <button type="button" disabled={!canGroup} aria-pressed={canGroup && grouped}
-                title={canGroup ? "Group similar photos" : "Clear search and filters to group photos"}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 aria-pressed:bg-indigo-500/20 aria-pressed:text-indigo-200 aria-pressed:border-indigo-400/50 disabled:opacity-40 cursor-pointer"
-                onClick={() => {
-                  localStorage.setItem("groupPhotos", grouped ? "off" : "on");
-                  setGrouped(!grouped);
-                }}>
-                <Layers size={15} /> {canGroup && grouped ? "Grouped" : "Group similar"}
-              </button>
-              <input
-                type="date"
-                title="From date"
-                value={filter.date_from ?? ""}
-                onChange={(e) =>
-                  setFilter((f) => ({ ...f, date_from: e.target.value || undefined }))
-                }
-                className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 focus:border-indigo-500/60 focus:outline-none"
-              />
-              <input
-                type="date"
-                title="To date"
-                value={filter.date_to ?? ""}
-                onChange={(e) =>
-                  setFilter((f) => ({ ...f, date_to: e.target.value || undefined }))
-                }
-                className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 focus:border-indigo-500/60 focus:outline-none"
-              />
-
-              <div className="relative">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-                <input
-                  type="text"
-                  value={searchInput}
-                  onChange={(e) => setSearchInput(e.target.value)}
-                  placeholder="Semantic search..."
-                  className="w-48 rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pr-7 pl-8 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500/60 focus:outline-none"
-                />
-                {searchInput && (
-                  <button
-                    type="button"
-                    onClick={() => setSearchInput("")}
-                    className="absolute top-1/2 right-2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200 cursor-pointer"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
-
-              <button
-                type="button"
-                onClick={() =>
-                  setSort((s) => (s === "date_desc" ? "date_asc" : "date_desc"))
-                }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 hover:text-white cursor-pointer"
-              >
-                <ArrowUpDown className="h-3.5 w-3.5 text-zinc-400" />
-                {sort === "date_desc" ? "Newest" : "Oldest"}
-              </button>
-            </div>
-          )}
-        </header>
+        {activeTab === "photos"
+          ? <GalleryHeader title={title} baseUrl={baseUrl} scope={filter} album={similar ? undefined : album}
+              people={peopleData.items} similar={similar} query={searchInput} onQuery={setSearchInput} mode={searchMode} setMode={setSearchMode}
+              filters={activeFilters} setFilters={setFilters} blocked={blocked}
+              onBack={() => {
+                if (similar) { setSimilar(null); setSimilarFilters({}); }
+                else navigate(filter.person_id ? "people" : filter.trip_id ? "trips" :
+                  filter.category || filter.scene_cluster_id ? "categories" : "photos");
+              }}
+              onEdit={a => organizer.showDialog({ action: "rename", album: a })}
+              onDelete={a => organizer.showDialog({ action: "delete", album: a })}/>
+          : <header className="gallery-heading section-heading"><h1>{title}</h1></header>}
 
         {toastError && (
           <div className="flex items-center justify-between bg-rose-500/15 px-6 py-2 text-xs text-rose-200 border-b border-rose-500/30">
@@ -397,17 +340,35 @@ export function App() {
         <main className="min-h-0 flex-1">
           {activeTab === "photos" && (
             <PhotoGrid
-              grouped={grouped && canGroup}
+              controls={{
+                canGroup, grouped: grouped && canGroup, sort, density,
+                onToggleSort: () => setSort(s => s === "date_desc" ? "date_asc" : "date_desc"),
+                setDensity: next => { localStorage.setItem("lumina.density", next); setDensity(next); },
+                onToggleGroup: () => {
+                  localStorage.setItem("groupPhotos", grouped ? "off" : "on");
+                  setGrouped(!grouped);
+                },
+              }}
+              actions={{
+                busy: organizer.busy, favoriteOverrides: organizer.overrides,
+                onFavorite: (ids, present) => organizer.change("favorites", ids, present),
+                onAddToAlbum: (ids, done) => organizer.showDialog({ action: "add", ids, onDone: done }),
+                onRemoveFromAlbum: album && !similar ? ids => organizer.change(album, ids, false) : undefined,
+                onSimilar: photo => { setSimilar(photo); setSimilarFilters({}); },
+              }}
+              comparing={comparing} setComparing={setComparing}
+              refined={!!(filterTags(activeFilters, peopleData.items).length || (!similar && searchQuery.trim()))}
+              onClear={() => similar ? setSimilarFilters({}) : clearSearch()}
+              onLibrary={() => navigate("photos")}
               onChange={() => setRefreshKey(k => k + 1)}
               baseUrl={baseUrl}
-              filter={filter}
-              sort={sort}
-              search={searchQuery}
-              refreshKey={refreshKey}
+              filter={galleryFilter}
+              search={query}
+              refreshKey={gridRevision}
               onAddFolder={() => void handleAddFolder()}
               onSelectPhoto={(photo, index, total, resolveAt) =>
                 setLightbox({
-                  photoId: photo.id,
+                  photo,
                   index,
                   total,
                   resolveAt,
@@ -429,8 +390,7 @@ export function App() {
               unresolvedDecisions={peopleData.unresolved_decisions ?? 0}
               loading={clustersLoading}
               onSelectPerson={(person) => {
-                setActiveTab("photos");
-                setFilter({ person_id: person.id, label: person.name });
+                navigate("photos", { person_id: person.id, label: person.name });
               }}
               onRenamePerson={handleRenamePerson}
               refreshKey={refreshKey}
@@ -442,12 +402,15 @@ export function App() {
             <DuplicatesView
               baseUrl={baseUrl}
               refreshKey={refreshKey}
-              onSelectPhoto={(photo) =>
+              favoriteOverrides={organizer.overrides}
+              busy={organizer.busy}
+              onFavorite={(ids, present) => organizer.change("favorites", ids, present)}
+              onSelectPhoto={(photo, index, total, resolveAt) =>
                 setLightbox({
-                  photoId: photo.id,
-                  index: 0,
-                  total: 1,
-                  resolveAt: async () => photo,
+                  photo,
+                  index,
+                  total,
+                  resolveAt,
                 })
               }
             />
@@ -459,8 +422,7 @@ export function App() {
               trips={trips}
               loading={clustersLoading}
               onSelectTrip={(trip) => {
-                setActiveTab("photos");
-                setFilter({ trip_id: trip.id, label: trip.name });
+                navigate("photos", { trip_id: trip.id, label: trip.name });
               }}
               onRenameTrip={handleRenameTrip}
             />
@@ -472,12 +434,10 @@ export function App() {
               categories={categories}
               loading={clustersLoading}
               onSelectCategory={(cat) => {
-                setActiveTab("photos");
-                setFilter({ category: cat.name, label: cat.name });
+                navigate("photos", { category: cat.name, label: cat.name });
               }}
               onSelectTheme={(theme) => {
-                setActiveTab("photos");
-                setFilter({ scene_cluster_id: theme.id, label: theme.label });
+                navigate("photos", { scene_cluster_id: theme.id, label: theme.label });
               }}
             />
           )}
@@ -490,25 +450,46 @@ export function App() {
       {lightbox && (
         <LightboxModal
           baseUrl={baseUrl}
-          photoId={lightbox.photoId}
+          photoId={lightbox.photo.id}
+          favorite={favorite}
+          favoriteBusy={organizer.busy}
+          onAddToAlbum={() => organizer.showDialog({ action: "add", ids: [lightbox.photo.id] })}
+          onSimilar={() => {
+            if (activeTab !== "photos") navigate("photos");
+            setSimilar(lightbox.photo);
+            setSimilarFilters({});
+            setLightbox(null);
+          }}
+          onToggleFavorite={id => void organizer.change("favorites", [id], !favorite)}
           index={lightbox.index}
           total={lightbox.total}
           refreshKey={refreshKey}
           onClose={() => setLightbox(null)}
           onNavigate={(delta) => void handleLightboxNavigate(delta)}
-          onApplyFilter={(nextFilter, tab) => {
-            if (tab) setActiveTab(tab);
-            setFilter(nextFilter);
-          }}
+          onApplyFilter={(nextFilter, tab) => navigate(tab || "photos", nextFilter)}
           onPeopleChanged={() => void refreshAll()}
         />
       )}
 
+      {organizer.dialog && <AlbumDialog baseUrl={baseUrl} state={organizer.dialog} busy={organizer.busy}
+        error={organizer.dialogError} albums={organizer.library.albums} onClose={() => organizer.showDialog(null)}
+        onSubmit={organizer.submit}/>}
+      {removeFolder && <RemoveFolderDialog folder={removeFolder} busy={removing} onClose={() => setRemoveFolder(null)}
+        onConfirm={() => void handleDeleteFolder(removeFolder.id)}/>}
+      {organizer.notice && <div role={organizer.notice.error ? "alert" : "status"} className="library-toast">
+        {organizer.notice.error ? <AlertCircle size={17} className="shrink-0 text-rose-300"/> :
+          <CheckCircle2 size={17} className="shrink-0 text-emerald-300"/>}
+        <span className="truncate">{organizer.notice.message}</span>
+        {organizer.undo && <button type="button" className="text-btn" disabled={organizer.busy} onClick={organizer.undo}>
+          <Undo2 size={15}/>Undo
+        </button>}
+        <button type="button" title="Dismiss message" className="icon-btn" onClick={() => organizer.setNotice(null)}><X size={15}/></button>
+      </div>}
       {settingsOpen && (
         <SettingsModal
           baseUrl={baseUrl}
           health={health}
-            onHealthChange={setHealth}
+          onHealthChange={setHealth}
           onClose={() => setSettingsOpen(false)}
           onJobStarted={() => setRefreshKey((k) => k + 1)}
         />

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+import numpy as np
+
+from backend.photo_filters import LibraryFilters
 
 from backend.pipelines.dedup import find_duplicate_groups
 
@@ -13,6 +16,8 @@ router = APIRouter()
 def search_endpoint(
     request: Request,
     q: Optional[str] = Query(default=None),
+    library: LibraryFilters = Depends(),
+    similar_to: int | None = Query(default=None, gt=0, le=2**63 - 1),
     person_id: Optional[int] = Query(default=None),
     trip_id: Optional[int] = Query(default=None),
     category: Optional[str] = Query(default=None),
@@ -26,6 +31,21 @@ def search_endpoint(
 ):
     from backend.pipelines.search import search_photos
 
+    vector = None
+    if similar_to is not None:
+        if q and q.strip():
+            raise HTTPException(422, "Choose a photo or a description to search.")
+        row = request.app.state.db.get_conn().execute(
+            "SELECT clip_embedding FROM photos WHERE id=? AND ingest_status='indexed'", (similar_to,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "This photo is no longer indexed.")
+        if not row[0] or len(row[0]) % 4:
+            raise HTTPException(409, "Visual search isn't ready for this photo. Finish scanning and try again.")
+        vector = np.frombuffer(row[0], dtype=np.float32)
+        if not np.isfinite(vector).all() or not np.any(vector):
+            raise HTTPException(409, "Visual search data is unavailable. Rescan this folder and try again.")
+
     model_cache = getattr(request.app.state, "clip_model_cache", None)
     if model_cache is None:
         model_cache = {}
@@ -34,6 +54,9 @@ def search_endpoint(
     return search_photos(
         request.app.state.db,
         q=q,
+        library=library,
+        similar_to=similar_to,
+        query_vector=vector,
         person_id=person_id,
         trip_id=trip_id,
         category=category,

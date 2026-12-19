@@ -1,6 +1,6 @@
 [package]
 name = "lumina-photo-gallery"
-version = "0.1.0"
+version = "2.9.0"
 description = "Local offline desktop photo gallery with face, trip, and scene clustering"
 authors = ["Lumina Gallery"]
 edition = "2021"

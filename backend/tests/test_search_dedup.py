@@ -234,3 +234,9 @@ def test_near_duplicate_grouping_without_deleting_files(tmp_path: Path) -> None:
     resp = client.get("/api/duplicates", params={"clip_threshold": 0.96, "max_hamming": 10})
     assert resp.status_code == 200
     assert resp.json()["total_groups"] == 1
+
+    # Zero-norm CLIP vectors must be ignored safely in vectorized dedup without crashing
+    with db.write_tx() as conn:
+        conn.execute("UPDATE photos SET clip_embedding = ? WHERE id = ?", (np.zeros(512, dtype=np.float32).tobytes(), seeded["pid_a"]))
+    after_zero = find_duplicate_groups(db, data_dir, clip_threshold=0.96, max_hamming=10)
+    assert after_zero["total_groups"] == 0

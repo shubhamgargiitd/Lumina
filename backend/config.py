@@ -107,6 +107,9 @@ def resolve_default_config_path() -> Path:
 
 
 def resolve_default_data_dir() -> Path:
+    override = os.environ.get("GALLERY_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
     if is_frozen():
         local_app_data = os.environ.get("LOCALAPPDATA")
         if local_app_data:

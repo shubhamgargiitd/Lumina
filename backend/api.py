@@ -12,15 +12,18 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 import yaml
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict, Field
 
+from backend import __version__
 from backend.config import AppConfig
 from backend.db import Database
+from backend.photo_filters import LibraryFilters
 from backend.hardware import HardwareStatus, probe_hardware
+from backend.routes.library import router as library_router
 from backend.routes.people import router as people_router
 from backend.routes.search import router as search_router
 from backend.routes.stacks import router as stacks_router
@@ -176,7 +179,7 @@ def create_app(
 
     app = FastAPI(
         title="Local Photo Gallery API",
-        version="0.1.0",
+        version=__version__,
         lifespan=lifespan,
     )
 
@@ -218,7 +221,7 @@ def create_app(
     def health() -> Dict[str, Any]:
         return {
             "status": "ok",
-            "version": "0.1.0",
+            "version": __version__,
             "db_ready": True,
             "hardware_pending": hw_status is pending,
             "gpu_available": hw_status.cuda_available and config.hardware.prefer_gpu,
@@ -328,6 +331,9 @@ def create_app(
 
     @app.get("/api/photos", response_model=PhotoListResponse)
     def list_photos(
+        library: LibraryFilters = Depends(),
+        date_from: str | None = None,
+        date_to: str | None = None,
         grouped: bool = False,
         stacks_only: bool = False,
         stack_id: Optional[str] = None,
@@ -341,7 +347,8 @@ def create_app(
         search: Optional[str] = Query(default=None),
         sort: str = Query(default="date_desc", pattern="^(date_desc|date_asc)$"),
     ) -> PhotoListResponse:
-        rows, total = db.query_photos(
+        rows, total, stack_count = db.query_photo_page(
+            library=library, date_from=date_from, date_to=date_to,
             grouped=grouped,
             stacks_only=stacks_only,
             stack_id=stack_id,
@@ -362,7 +369,7 @@ def create_app(
             )
             for r in rows
         ]
-        return PhotoListResponse(items=items, total=total, offset=offset, limit=limit)
+        return PhotoListResponse(items=items, total=total, stack_count=stack_count, offset=offset, limit=limit)
 
     @app.get("/api/photos/{photo_id}", response_model=PhotoDetail)
     def get_photo_detail(photo_id: int) -> PhotoDetail:
@@ -370,6 +377,7 @@ def create_app(
         if detail is None:
             raise HTTPException(status_code=404, detail="Photo not found")
         return PhotoDetail(
+            favorite=bool(detail["favorite"]),
             id=detail["id"],
             folder_id=detail["folder_id"],
             folder_path=detail["folder_path"],
@@ -427,6 +435,7 @@ def create_app(
             unresolved_decisions=overview["unresolved_decisions"],
         )
 
+    app.include_router(library_router)
     app.include_router(people_router)
     app.include_router(search_router)
     app.include_router(stacks_router)

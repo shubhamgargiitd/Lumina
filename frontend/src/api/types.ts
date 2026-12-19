@@ -36,6 +36,7 @@ export interface FolderItem {
 }
 
 export interface PhotoSummary {
+  favorite?: boolean;
   stack_id?: string | null;
   stack_kind?: "exact" | "near_duplicate" | "similar_stack";
   stack_reason?: string | null;
@@ -59,6 +60,7 @@ export interface PhotoSummary {
 export interface PhotoListResponse {
   items: PhotoSummary[];
   total: number;
+  stack_count: number;
   offset: number;
   limit: number;
 }
@@ -80,6 +82,7 @@ export interface CategoryScore {
 }
 
 export interface PhotoDetail {
+  favorite?: boolean;
   id: number;
   folder_id: number;
   folder_path: string;
@@ -521,7 +524,35 @@ export interface ProgressEventPayload {
 
 export type NavTab = "photos" | "people" | "trips" | "categories" | "duplicates";
 
+export interface Album {
+  id: number;
+  name: string;
+  photo_count: number;
+  cover_photo_id: number | null;
+}
+
+export interface Library {
+  albums: Album[];
+  favorite_count: number;
+}
+
+export interface MembershipResult {
+  changed_ids: number[];
+}
+
+export type SearchMode = "description" | "filename";
+export type Density = "compact" | "comfortable" | "large";
+
 export interface PhotoFilter {
+  favorite?: boolean;
+  album_id?: number;
+  unfiled?: boolean;
+  has_gps?: boolean;
+  has_faces?: boolean;
+  orientation?: "portrait" | "landscape" | "square";
+  filename?: string;
+  camera?: string;
+  similar_to?: number;
   folder_id?: number;
   person_id?: number;
   trip_id?: number;
@@ -586,6 +617,7 @@ export interface SearchResponse {
 }
 
 export interface DuplicatePhotoItem {
+  favorite?: boolean;
   id: number;
   folder_id: number;
   file_name: string;
