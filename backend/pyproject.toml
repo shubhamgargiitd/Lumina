@@ -1,6 +1,6 @@
 [project]
 name = "photo-gallery-backend"
-version = "2.9.0"
+version = "3.0.0"
 description = "Local offline photo gallery indexing, clustering, and FastAPI backend"
 requires-python = ">=3.12,<3.13"
 dependencies = [

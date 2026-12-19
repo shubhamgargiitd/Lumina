@@ -23,7 +23,7 @@ function fixtures() {
     effective_at: "2026-01-01", thumbnail_url: "/api/media/thumb/" + (i+1)
   }));
   const albums=[];
-  const people = [{id: 1, name: "Sam", face_count: 2, photo_count: 2}, {id: 2, name:"Alex", face_count:2, photo_count:2}];
+  const people = [{id: 1, name: "Sam", is_user_named:true, face_count: 2, photo_count: 2}, {id: 2, name:"Alex", is_user_named:false, face_count:9, photo_count:2}];
   let canUndoMerge = false;
   let membershipVersion = 1;
   let dismissed = false;
@@ -105,6 +105,9 @@ function fixtures() {
     else if (p === "/api/people/1/avatar") data=people[0];
     else if (p === "/api/people/1/faces/9") data={status:"ok"};
     else if (p === "/api/people/1" && method === "PATCH") { people[0].name=JSON.parse(init.body).name; data=people[0]; }
+    else if (p === "/api/people/review-pairs") data={membership_version:membershipVersion,items:dismissed||rejected||canUndoMerge?[]:[
+      {target_id:1,candidate_id:2,target_face:"/api/media/face/9",candidate_face:"/api/media/face/10"}
+    ]};
     else if (p === "/api/people/1/suggestions") {
       if (w.audit.failSuggestionsNext) { w.audit.failSuggestionsNext=false; return new Response("Suggestion timeout",{status:500}); }
       const cand = (!dismissed && !rejected) ? [{
@@ -291,6 +294,32 @@ async function check() {
   await click("Clear filters");
   await until(()=>q('.grid-count')?.textContent==="250 photos","clear person and camera filter");
   await click("People");
+  await until(()=>button("Review merge"),"automatic suggestion");
+  const minimum=q('[aria-label="Minimum photos per person"]');
+  if(minimum.value!=="5" || q('[title="Find matches for Alex"]') || !q('[title="Find matches for Sam"]')) throw Error("minimum distinct photos or named exception");
+  await click("Show all (1 hidden)");
+  await until(()=>q('[title="Find matches for Alex"]'),"restore rare profiles");
+  minimum.value="10"; minimum.dispatchEvent(new w.Event("change",{bubbles:true}));
+  await until(()=>!q('[title="Find matches for Alex"]'),"raise photo threshold");
+  await click("Review merge");
+  await until(()=>button("Confirm Merge") && !button("Confirm Merge").disabled,"suggested pair preview");
+  if(w.audit.calls.includes("POST /api/people/merge/batch")) throw Error("suggestion auto merged");
+  await click("Cancel");
+  await until(()=>button("Review merge"),"cancel suggested merge");
+  await click("Later");
+  await until(()=>w.audit.calls.includes("POST /api/people/1/suggestions/dismiss") && !button("Review merge"),"snooze suggested pair");
+  await title("Find matches for Sam");
+  await click("Show 1 snoozed");
+  await until(()=>text().includes("Side-by-Side Comparison"),"restore snoozed pair");
+  q('[aria-label="Close match review"]').click();
+  await until(()=>button("Review merge"),"restored automatic pair");
+  await click("Different people");
+  await until(()=>w.audit.calls.includes("POST /api/people/1/suggestions/reject") && !button("Review merge"),"separate automatic pair");
+  await click("Separated Pairs");
+  await click("Allow suggestions again");
+  await until(()=>text().includes("No profiles have been marked"),"reconsider automatic pair");
+  q('[aria-label="Separated People Pairs"] button').click();
+  await until(()=>button("Review merge"),"reconsidered automatic pair");
   await title("Rename person");
   const name=q("input[autofocus]") || doc.activeElement;
   setInput(name,"Jamie"); name.dispatchEvent(new w.KeyboardEvent("keydown",{key:"Enter",bubbles:true}));
@@ -304,7 +333,7 @@ async function check() {
   const cards=doc.querySelectorAll("button.rounded-full,button.overflow-hidden.rounded-full");
   if(cards.length<2) throw Error("missing person cards");
   cards[0].click(); await sleep(80); cards[1].click();
-  await until(()=>w.audit.calls.includes("POST /api/people/merge/preview"),"merge preview");
+  await until(()=>w.audit.calls.filter(c=>c==="POST /api/people/merge/preview").length>=2,"merge preview");
   if(w.audit.calls.includes("POST /api/people/merge/batch") || w.audit.calls.includes("POST /api/people/merge")) throw Error("avatar click committed merge");
   await click("Confirm Merge");
   await until(()=>w.audit.calls.includes("POST /api/people/merge/batch"),"batch merge");
@@ -326,7 +355,7 @@ async function check() {
   await click("Separated Pairs");
   await until(()=>text().includes("Allow suggestions again"),"rejections list");
   await click("Allow suggestions again");
-  await until(()=>w.audit.calls.includes("DELETE /api/people/rejections/1"),"reverse rejection");
+  await until(()=>w.audit.calls.filter(c=>c==="DELETE /api/people/rejections/1").length===2,"reverse rejection");
   q('[aria-label="Separated People Pairs"] button').click();
   await title("Find matches for Jamie");
   await until(()=>text().includes("Side-by-Side Comparison"),"suggestions after unreject");
@@ -361,6 +390,7 @@ async function check() {
   setInput(q('[aria-label="Search by description"]'),"");
   await until(()=>button("Grouped"),"back to browsing");
   await click("People");
+  await until(()=>q('[aria-label="Minimum photos per person"]')?.value==="10","saved people filter");
   w.audit.catalogSize=100000;
   const started=performance.now(), startCalls=calls();
   await click("All Photos");

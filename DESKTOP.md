@@ -1,19 +1,27 @@
 # Lumina for this Windows workspace
 
-Open **Lumina-V2.9.exe** in the project root. It starts the local backend on a private loopback port and opens the embedded gallery. Keep this project in its build location with its Python environment, local weights and data folder. This is the smallest option for this computer. It uses the existing workspace catalog in `data/desktop`.
+Open **Lumina-V3.0.exe** in the project root. It starts the local backend on a private loopback port and opens the embedded gallery. Keep this project in its build location with its Python environment, local weights and data folder. This is the smallest option for this computer. It uses the existing workspace catalog in `data/desktop`.
 
-## Organize photos in V2.9
+## First scan and People review
+
+1. Click **Add Folder** and select the folder containing your photos. Leave Lumina open and the drive connected during the first scan. The app indexes files in place. Keep a separate backup of your originals.
+2. After face processing finishes, open **People**. **Minimum appearances** starts at **5+ photos**. Lumina counts distinct photos and always includes anyone you named. Choose **All people**, 3, 5, 10, 20 or 50 photos. The app remembers your choice on this computer. **Show all** reveals smaller groups. Hiding a group leaves its photos and face data intact.
+3. When there is a likely match, **Are these the same person?** shows two face crops. The second group can be smaller than your minimum. Lumina skips pairs that share a photo or were marked as different. On large libraries the automatic check looks at a shortlist. Use **Find matches** on a profile to check more broadly.
+4. Click **Review merge** to see sample photos and the combined photo count. Check the name you want to keep and use **Make Target** to switch if needed. Only **Confirm Merge** combines the suggested profiles. **Undo Merge** reverses the latest eligible merge.
+5. Use **Different people** to keep the profiles separate. Reverse this under **Separated Pairs**. Choose **Later** to hide a suggestion until you restore snoozed matches under **Find matches** on the first profile.
+
+## Organize photos in V3.0
 
 - Use **Ctrl+click** to select individual photos, **Shift+click** for a range and **Ctrl+A** for up to 5,000 results. Selecting a collapsed stack picks its cover. Open the stack to choose individual members.
 - Select two to four photos to compare them. Mark favorites with the heart or **F** in the viewer. Change album membership from the selection bar. Undo reverses only the entries changed by the last action. Removing an album leaves the original files in place.
 - Press **Ctrl+F** or **/** to search. Choose a description or file name, refine the results with **Filters**, or use **Find similar** for up to 60 other indexed images.
 - In the viewer, use the wheel or double-click to zoom, drag to pan, **0** to fit, **1** for actual size, **I** for details, **Shift+F** for faces, and **Esc** to close.
 
-## Standalone Windows package
+## Windows delivery
 
-Keep the MSI and all seven CAB files together in `release-archive/Lumina-V2.9-x64`. The package includes a second copy of the runtime and models for computers without this checkout. The installed application uses `%LOCALAPPDATA%\PhotoGallery` by default. WebView2 must be present for offline installation. The local build is unsigned. Installing it on this workspace computer would consume roughly another 6.84 GiB before catalogs, previews and installer overhead.
+The V3.0 executable uses the environment and models in this project. Keep it here. Older installations and installers are unnecessary on this computer. To test the workspace backend with disposable images, run `backend\.venv\Scripts\python.exe -m scripts.verify_release --workspace --device both` from the project root.
 
-## Try V2.9 on a separate catalog
+## Try V3.0 on a separate catalog
 
 Close any running Lumina windows. In PowerShell at the project root, run the following to start with a fresh catalog and isolated WebView settings. Add a small test folder in that window. The test catalog stays on disk in the printed location.
 
@@ -23,7 +31,7 @@ Close any running Lumina windows. In PowerShell at the project root, run the fol
     New-Item -ItemType Directory -Path $testRoot | Out-Null
     Write-Output $testRoot
     $start = [System.Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = (Resolve-Path .\Lumina-V2.9.exe).Path
+    $start.FileName = (Resolve-Path .\Lumina-V3.0.exe).Path
     $start.UseShellExecute = $false
     $start.EnvironmentVariables.Remove("GALLERY_DEV_BACKEND_URL")
     $start.EnvironmentVariables["GALLERY_DATA_DIR"] = Join-Path $testRoot "catalog"
@@ -32,7 +40,7 @@ Close any running Lumina windows. In PowerShell at the project root, run the fol
 }
 ```
 
-Normal launches use the shared desktop catalog. The older workspace executables also load Python from this checkout. Opening one changes the interface but does not restore an earlier backend or database. Before upgrading the live catalog, close Lumina and back up the desktop data directory. A full rollback requires matching prior backend code, dependencies and catalog backup. Rebuilding caches cannot undo a migration.
+Normal launches use the shared desktop catalog. A full rollback requires matching prior backend code, dependencies and catalog backup.
 
 ## Working with stacks
 
@@ -86,7 +94,7 @@ $recovered = Join-Path (Resolve-Path .\data).Path ("recovered-" + [guid]::NewGui
 & .\backend\.venv\Scripts\python.exe -m backend.services.catalog_backup restore $copy.FullName $recovered
 if ($LASTEXITCODE -ne 0) { throw "Restore failed" }
 $start = [System.Diagnostics.ProcessStartInfo]::new()
-$start.FileName = (Resolve-Path .\Lumina-V2.9.exe).Path
+$start.FileName = (Resolve-Path .\Lumina-V3.0.exe).Path
 $start.UseShellExecute = $false
 $start.EnvironmentVariables.Remove("GALLERY_DEV_BACKEND_URL")
 $start.EnvironmentVariables["GALLERY_DATA_DIR"] = $recovered
@@ -98,4 +106,4 @@ Only the restored copy has pending scans cancelled. It still references the orig
 
 ## Rebuild
 
-Run `powershell -ExecutionPolicy Bypass -File scripts/build_desktop.ps1 -OutputName Lumina-V2.9.exe` with Lumina closed. This embeds the React bundle and binds the executable to this checkout. Rebuild if the checkout moves. Reserve `npm run build:sidecar` for producing a new standalone installer. That build stages about 6.83 GiB twice and writes about 4.84 GiB of release files, plus compiler and WiX temporary data.
+Run `powershell -ExecutionPolicy Bypass -File scripts/build_desktop.ps1 -OutputName Lumina-V3.0.exe` with Lumina closed. This embeds the React bundle and binds the executable to this checkout. Rebuild if the checkout moves. Reserve `npm run build:sidecar` for producing a new standalone installer. That build stages about 6.83 GiB twice and writes about 4.84 GiB of release files, plus compiler and WiX temporary data.

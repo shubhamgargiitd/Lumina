@@ -12,7 +12,7 @@ Provenance note:
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import math
 from pathlib import Path
@@ -217,6 +217,7 @@ class ProfileIndexSnapshot:
     rejected_pairs: Set[Tuple[str, str]]
     suggestions_by_person: Dict[Tuple[int, int], List[Dict[str, Any]]]
     built_at_ms: float
+    review_pairs: Optional[List[Dict[str, Any]]] = None
 
     def estimated_memory_bytes(self) -> int:
         total = 0
@@ -232,6 +233,7 @@ class SuggestionCache:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self.review_lock = threading.Lock()
         self._snapshot: Optional[ProfileIndexSnapshot] = None
 
     def invalidate(self) -> None:
@@ -730,6 +732,75 @@ def _rank_candidates_for_profile(
 ) -> List[Dict[str, Any]]:
     verified, _ = _evaluate_candidates_for_profile(snapshot, person_id)
     return verified
+
+
+def _review_neighborhoods(snapshot: ProfileIndexSnapshot):
+    """Bound the automatic pass. Manual Find matches still searches every profile."""
+    spaces: Dict[int, List[ProfileEntry]] = defaultdict(list)
+    for profile in snapshot.profiles.values():
+        if profile.centroid is not None and len(profile.exemplars) >= 2:
+            spaces[profile.dim].append(profile)
+    for profiles in spaces.values():
+        if len(profiles) <= 64:
+            for profile in profiles:
+                yield profile, snapshot
+            continue
+        centers = np.stack([p.centroid for p in profiles])
+        # Only retain a block of similarities, even for thousands of people.
+        for start in range(0, len(profiles), 128):
+            scores = centers[start:start + 128] @ centers.T
+            for i, row in enumerate(scores, start):
+                row[i] = -np.inf
+                if row.max() < 0.20:
+                    continue
+                near = np.argsort(-row, kind="stable")[:24]
+                pool = {profiles[j].person_id: profiles[j] for j in near}
+                pool[profiles[i].person_id] = profiles[i]
+                yield profiles[i], replace(snapshot, profiles=pool)
+
+
+def _rank_review_pairs(snapshot: ProfileIndexSnapshot) -> List[Dict[str, Any]]:
+    pairs = {}
+    for target, neighborhood in _review_neighborhoods(snapshot):
+        for match in _rank_candidates_for_profile(neighborhood, target.person_id):
+            other = snapshot.profiles[match["person_id"]]
+            # Prefer the user's name, then the larger album, as merge destination.
+            if (target.is_user_named, target.photo_count, -target.person_id) < (
+                other.is_user_named, other.photo_count, -other.person_id
+            ):
+                continue
+            if match["support_photos"] < 2:
+                continue
+            pairs[target.person_id, other.person_id] = {
+                "target_id": target.person_id,
+                "candidate_id": other.person_id,
+                "target_face": match["target_sample_faces"][0]["face_url"],
+                "candidate_face": match["candidate_sample_faces"][0]["face_url"],
+                "similarity": match["similarity"],
+            }
+    return sorted(pairs.values(), key=lambda p: (-p["similarity"], p["target_id"], p["candidate_id"]))
+
+
+def get_review_pairs(db: Database, cache: SuggestionCache, model_name: str, minimum: int):
+    with cache.review_lock:
+        snapshot = cache.get_or_build_snapshot(db, model_name=model_name)
+        if snapshot.review_pairs is None:
+            snapshot.review_pairs = _rank_review_pairs(snapshot)
+    # Later does not bump the membership version. Always re-read it, in either direction.
+    snoozed = {frozenset(row) for row in db.get_conn().execute(
+        "SELECT source_person_id, candidate_person_id FROM person_suggestion_dismissals"
+    )}
+    items = []
+    for pair in snapshot.review_pairs:
+        target = snapshot.profiles[pair["target_id"]]
+        if not target.is_user_named and target.photo_count < minimum:
+            continue
+        if frozenset((target.person_id, pair["candidate_id"])) in snoozed:
+            continue
+        items.append(pair)
+        if len(items) == 12:
+            break
+    return {"membership_version": snapshot.membership_version, "items": items}
 
 
 def get_profile_suggestions(

@@ -32,6 +32,39 @@ logger = logging.getLogger(__name__)
 MAX_DETECTION_EDGE = 1280
 
 
+def _cluster_unit_faces(matrix: np.ndarray, eps: float, min_samples: int) -> np.ndarray:
+    """Exact cosine DBSCAN for unit vectors, with bounded scratch space at the default density."""
+    if min_samples != 2 or len(matrix) < 2048:
+        from sklearn.cluster import DBSCAN
+        return DBSCAN(eps=eps, min_samples=min_samples, metric="cosine").fit_predict(matrix)
+
+    # With min_samples=2 each face counts itself. Every non-isolated point is
+    # core, so clusters are connected components of the radius graph. Consume
+    # one triangle in strips and discard edges instead of storing all neighbors.
+    size = len(matrix)
+    groups = np.arange(size, dtype=np.int32)
+    block = max(1, min(512, 8_000_000 // size))
+    for start in range(0, size, block):
+        stop = min(start + block, size)
+        neighbors = matrix[start:stop] @ matrix[:stop].T >= 1.0 - eps
+        for i, row in enumerate(neighbors, start):
+            hits = np.flatnonzero(row[:i])
+            if not hits.size:
+                continue
+            roots = groups[hits]
+            first = roots.min()
+            groups[i] = first
+            if roots.max() != first:
+                # A bridge joins previously separate components.
+                prefix = groups[:i]
+                prefix[np.isin(prefix, np.unique(roots))] = first
+    # Label by first occurrence as in sklearn, leaving singletons as noise.
+    counts = np.bincount(groups, minlength=size)
+    labels = np.full(size, -1, dtype=np.int32)
+    labels[counts > 1] = np.arange(np.count_nonzero(counts > 1))
+    return labels[groups]
+
+
 def _select_onnx_providers(prefer_gpu: bool) -> List[str]:
     prepare_onnx_runtime()
     try:
@@ -481,24 +514,23 @@ def run_face_pipeline(
             return {"faces_detected": total_detected_now, "people_clusters": count}
 
         matrix = np.vstack(valid_vecs)
-        from sklearn.cluster import DBSCAN
-        labels = DBSCAN(
-            eps=cfg.dbscan_eps,
-            min_samples=cfg.dbscan_min_samples,
-            metric="cosine",
-        ).fit_predict(matrix)
+        del valid_vecs
+        labels = _cluster_unit_faces(matrix, cfg.dbscan_eps, cfg.dbscan_min_samples)
 
         existing_named = db.get_named_person_centroids()
-        unique_labels = sorted({int(lbl) for lbl in labels if lbl >= 0})
+        by_label: Dict[int, List[int]] = {}
+        for index, label in enumerate(labels):
+            if label >= 0:
+                by_label.setdefault(int(label), []).append(index)
 
         cluster_infos: List[Dict[str, Any]] = []
         centroids: List[np.ndarray] = []
         rep_faces: List[Dict[str, Any]] = []
         label_to_temp_id: Dict[int, int] = {}
 
-        for temp_id, lbl in enumerate(unique_labels):
+        for temp_id, lbl in enumerate(sorted(by_label)):
             label_to_temp_id[lbl] = temp_id
-            idxs = [i for i, v in enumerate(labels) if int(v) == lbl]
+            idxs = by_label[lbl]
             sub_mat = matrix[idxs]
             centroid = sub_mat.mean(axis=0)
             norm = float(np.linalg.norm(centroid))

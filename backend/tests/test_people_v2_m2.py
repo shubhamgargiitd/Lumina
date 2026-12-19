@@ -219,12 +219,29 @@ def test_m2_gate_two_appearances_lookalike_cooccurrence_rejection_and_ignore(tmp
 
         # Rejected pair initially suggested, then "Different people" suppresses it durably (even across recluster!)
         assert p_to_reject in cand_ids
+        def automatic_pairs(minimum=5):
+            response = client.get("/api/people/review-pairs", params={"minimum": minimum})
+            assert response.status_code == 200
+            payload = response.json()
+            assert payload["membership_version"] == db.get_membership_version()
+            items = payload["items"]
+            assert len({frozenset((x["target_id"], x["candidate_id"])) for x in items}) == len(items)
+            assert all(x["target_face"] and x["candidate_face"] for x in items)
+            return [(x["target_id"], x["candidate_id"]) for x in items]
+
+        pairs = automatic_pairs()
+        assert (p_main, p_unseen_match) in pairs
+        assert (p_main, p_to_reject) in pairs
+        assert (p_main, p_cooccur) not in pairs
+        assert (p_main, p_isolated_lookalike) not in pairs
+        assert automatic_pairs(100) == []
         rej_resp = client.post(
             f"/api/people/{p_main}/suggestions/reject",
             json={"candidate_id": p_to_reject, "expected_version": sug_res["membership_version"]},
         )
         assert rej_resp.status_code == 200
         rej_id = rej_resp.json()["rejection_id"]
+        assert (p_main, p_to_reject) not in automatic_pairs()
 
         sug_after_rej = client.get(f"/api/people/{p_main}/suggestions").json()
         assert p_to_reject not in [c["person_id"] for c in sug_after_rej["candidates"]]
@@ -239,6 +256,7 @@ def test_m2_gate_two_appearances_lookalike_cooccurrence_rejection_and_ignore(tmp
             json={"candidate_id": p_unseen_match, "expected_version": sug_after_rej["membership_version"]},
         )
         assert dismiss_resp.status_code == 200
+        assert (p_main, p_unseen_match) not in automatic_pairs()
         sug_after_later = client.get(f"/api/people/{p_main}/suggestions").json()
         assert p_unseen_match not in [c["person_id"] for c in sug_after_later["candidates"]]
         assert len(client.get("/api/people/rejections").json()["items"]) == 1  # "Later" is separate from rejection!
@@ -249,6 +267,7 @@ def test_m2_gate_two_appearances_lookalike_cooccurrence_rejection_and_ignore(tmp
 
         # Reverse the durable rejection -> p_to_reject can be suggested again
         assert client.delete(f"/api/people/rejections/{rej_id}").status_code == 200
+        assert (p_main, p_to_reject) in automatic_pairs()
         sug_restored = client.get(f"/api/people/{p_main}/suggestions").json()
         assert p_to_reject in [c["person_id"] for c in sug_restored["candidates"]]
 

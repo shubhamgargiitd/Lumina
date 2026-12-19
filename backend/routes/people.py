@@ -18,7 +18,9 @@ from backend.services.face_recovery import (
     restore_dismissed_unassigned_faces,
     undo_last_face_assignment,
 )
-from backend.services.identity_suggestions import DEFAULT_MODEL_NAME, SuggestionCache, get_profile_suggestions
+from backend.services.identity_suggestions import (
+    DEFAULT_MODEL_NAME, SuggestionCache, get_profile_suggestions, get_review_pairs,
+)
 from backend.services.people_ops import (
     PeopleError,
     batch_merge_people,
@@ -151,6 +153,18 @@ class MatchCandidateOut(BaseModel):
     reason: str
     target_sample_faces: List[MergeSampleFaceOut] = Field(default_factory=list)
     candidate_sample_faces: List[MergeSampleFaceOut] = Field(default_factory=list)
+
+
+class ReviewPairOut(BaseModel):
+    target_id: int
+    candidate_id: int
+    target_face: str
+    candidate_face: str
+
+
+class ReviewPairsResponse(BaseModel):
+    membership_version: int
+    items: List[ReviewPairOut]
 
 
 class PersonSuggestionsResponse(BaseModel):
@@ -393,6 +407,15 @@ def _raise_people_http(exc: PeopleError) -> None:
             detail={"message": exc.detail, "code": exc.code, **exc.details},
         ) from exc
     raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.get("/review-pairs", response_model=ReviewPairsResponse)
+def review_pairs(request: Request, minimum: int = 5) -> ReviewPairsResponse:
+    state = request.app.state
+    result = get_review_pairs(
+        state.db, state.suggestion_cache, state.config.faces.model_name, max(1, minimum)
+    )
+    return ReviewPairsResponse(**result)
 
 
 @router.get("/rejections", response_model=RejectionsListResponse)

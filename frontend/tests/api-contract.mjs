@@ -86,7 +86,7 @@ const cases = {
   undoLastStackCorrection:[],
   fetchStackReviewSuggestions:[],
   resolveStackReviewSuggestion:[1,"accept"],
-  fetchPeople:[],renamePerson:[1,"Jamie"],fetchTrips:[],renameTrip:[1,"Trip"],fetchCategories:[],
+  fetchPeople:[],fetchReviewPairs:[5],renamePerson:[1,"Jamie"],fetchTrips:[],renameTrip:[1,"Trip"],fetchCategories:[],
   mergePeople:[1,2],previewBatchMerge:[1,[2,3],1],batchMergePeople:[{targetId:1,sourceIds:[2,3],expectedVersion:1,confirmCooccurrence:true}],undoLastMerge:[2],removePersonFace:[1,9],setPersonAvatar:[1,9],fetchPersonFaces:[1],
   fetchPersonSuggestions:[1,{limit:5,includeDismissed:true}],rejectPersonSuggestion:[1,2,1,"different"],dismissPersonSuggestion:[1,2,1],restoreDismissedSuggestions:[1],fetchPairRejections:[],deletePairRejection:[1],
   fetchUnassignedFaces:[{targetPersonId:1,mode:"ranked",scoringMode:"centroid",offset:0,limit:10,includeDismissed:true,includeRejected:true}],

@@ -122,6 +122,16 @@ export interface PersonCluster {
   sample_face_urls?: string[];
 }
 
+export interface ReviewPairs {
+  membership_version: number;
+  items: {
+    target_id: number;
+    candidate_id: number;
+    target_face: string;
+    candidate_face: string;
+  }[];
+}
+
 export interface UndoMergeInfo {
   merge_id: number;
   target_name: string;

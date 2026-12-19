@@ -36,7 +36,19 @@ import type {
   UndoMergeInfo,
 } from "../api/types";
 import { MatchReviewModal } from "./MatchReviewModal";
+import { PeopleSuggestions } from "./PeopleSuggestions";
 import { UnassignedFacesModal } from "./UnassignedFacesModal";
+
+const thresholds = [1, 3, 5, 10, 20, 50];
+const frequencyKey = "lumina.people.minimumPhotos";
+
+function initialMinimum() {
+  try {
+    const value = Number(localStorage.getItem(frequencyKey));
+    if (thresholds.includes(value)) return value;
+  } catch { /* Storage may be disabled in a private window. */ }
+  return 5;
+}
 
 interface PeopleViewProps {
   baseUrl: string;
@@ -74,6 +86,15 @@ export function PeopleView({
   const [editingId, setEditingId] = useState<number | null>(null);
   const [draftName, setDraftName] = useState("");
   const [mergeMode, setMergeMode] = useState(false);
+  const [minimum, setMinimum] = useState(initialMinimum);
+  const [pageSize, setPageSize] = useState(96);
+  const visible = useMemo(() => mergeMode ? people :
+    people.filter(p => p.is_user_named || p.photo_count >= minimum), [people, minimum, mergeMode]);
+  const changeMinimum = (value: number) => {
+    setMinimum(value);
+    setPageSize(96);
+    try { localStorage.setItem(frequencyKey, String(value)); } catch { /* Session only. */ }
+  };
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [targetId, setTargetId] = useState<number | null>(null);
   const [preview, setPreview] = useState<BatchMergePreviewResponse | null>(null);
@@ -124,13 +145,13 @@ export function PeopleView({
 
   // Fetch authoritative batch-merge preview (distinct photo union, sample faces, conflicts)
   useEffect(() => {
+    const seq = ++previewSeqRef.current;
+    setPreview(null);
     if (!mergeMode || targetId === null || sourceIds.length === 0) {
-      setPreview(null);
       setPreviewLoading(false);
       setConfirmConflict(false);
       return;
     }
-    const seq = ++previewSeqRef.current;
     setPreviewLoading(true);
     setConfirmConflict(false);
     setActionError(null);
@@ -209,7 +230,9 @@ export function PeopleView({
   };
 
   const handleConfirmBatchMerge = async () => {
-    if (targetId === null || sourceIds.length === 0) return;
+    if (targetId === null || !preview || previewLoading || merging || sourceIds.length === 0) return;
+    if (preview.target.id !== targetId || preview.sources.length !== sourceIds.length ||
+        preview.sources.some(source => !sourceIds.includes(source.id))) return;
     if (preview?.requires_extra_confirmation && !confirmConflict) return;
     setMerging(true);
     setActionError(null);
@@ -395,7 +418,7 @@ export function PeopleView({
     <div className="h-full overflow-y-auto p-6">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <div className="text-xs text-zinc-400">
-          {people.length} people
+          {visible.length === people.length ? people.length : `${visible.length} of ${people.length}`} people
           {unassignedFaces > 0 ? ` · ${unassignedFaces} unassigned faces` : ""}
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -545,6 +568,41 @@ export function PeopleView({
             </button>
           </div>
         </div>
+      )}
+
+      {!mergeMode && (
+        <div className="mb-4 flex flex-wrap items-center gap-3 text-xs text-zinc-400">
+          <label className="flex items-center gap-2 text-zinc-200">
+            Minimum appearances
+            <select className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2"
+              aria-label="Minimum photos per person" value={minimum}
+              onChange={event => changeMinimum(Number(event.target.value))}>
+              {thresholds.map(n => <option key={n} value={n}>{n === 1 ? "All people" : `${n}+ photos`}</option>)}
+            </select>
+          </label>
+          {minimum > 1 && <span>Named people always appear.</span>}
+          {visible.length < people.length && (
+            <button className="font-medium text-indigo-300 hover:underline" onClick={() => changeMinimum(1)}>
+              Show all ({people.length - visible.length} hidden)
+            </button>
+          )}
+        </div>
+      )}
+      {!mergeMode && !reviewPerson && !rejectionsOpen && people.length > 1 && visible.length > 0 && (
+        <PeopleSuggestions baseUrl={baseUrl} people={people} minimum={minimum}
+          version={membershipVersion} refreshKey={refreshKey} refresh={onPeopleChanged}
+          review={(target, candidate) => {
+            setStatusMessage(null);
+            setActionError(null);
+            setTargetId(target);
+            setSelectedIds([target, candidate]);
+            setMergeMode(true);
+          }} />
+      )}
+      {visible.length === 0 && (
+        <p className="py-10 text-center text-sm text-zinc-400">
+          No one appears in {minimum} photos yet. Choose a lower minimum to see smaller groups.
+        </p>
       )}
 
       {mergeMode && targetId !== null && sourceIds.length > 0 && (
@@ -729,7 +787,7 @@ export function PeopleView({
       )}
 
       <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-        {people.map((person) => {
+        {visible.slice(0, pageSize).map((person) => {
           const isEditing = editingId === person.id;
           const isSelected = selectedIds.includes(person.id);
           const isTarget = targetId === person.id;
@@ -759,7 +817,8 @@ export function PeopleView({
               <button
                 type="button"
                 onClick={() => handleCardClick(person)}
-                className="relative mb-3 h-28 w-28 overflow-hidden rounded-full bg-zinc-800 ring-2 ring-zinc-800 transition group-hover:ring-indigo-500/50 cursor-pointer"
+                aria-label={mergeMode ? `Select ${person.name}` : `View photos of ${person.name}`}
+                className="relative mb-3 aspect-square w-full max-w-28 overflow-hidden rounded-full bg-zinc-800 ring-2 ring-zinc-800 transition group-hover:ring-indigo-500/50 cursor-pointer"
               >
                 {person.avatar_url ? (
                   <img
@@ -877,6 +936,12 @@ export function PeopleView({
         })}
       </div>
 
+      {visible.length > pageSize && (
+        <button className="mx-auto my-5 block rounded-lg border border-zinc-700 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-800"
+          onClick={() => setPageSize(n => n + 96)}>
+          Show more people ({visible.length - pageSize} remaining)
+        </button>
+      )}
       {inspectPerson && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"

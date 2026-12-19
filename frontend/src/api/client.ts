@@ -29,6 +29,7 @@ import type {
   RejectSuggestionResponse,
   RejectUnassignedFaceResponse,
   RestoreDismissedResponse,
+  ReviewPairs,
   SearchResponse,
   SettingsPayload,
   StackActionResponse,
@@ -440,6 +441,10 @@ export async function fetchPersonFaces(
   personId: number
 ): Promise<PersonFacesResponse> {
   return apiJson<PersonFacesResponse>(baseUrl, `/api/people/${personId}/faces`);
+}
+
+export async function fetchReviewPairs(baseUrl: string, minimum: number, signal?: AbortSignal): Promise<ReviewPairs> {
+  return apiJson<ReviewPairs>(baseUrl, `/api/people/review-pairs?minimum=${minimum}`, { signal });
 }
 
 export async function fetchPersonSuggestions(

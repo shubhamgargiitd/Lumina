@@ -1,4 +1,4 @@
-"""Exercise the packaged Windows backend on CPU and CUDA with disposable data."""
+"""Exercise the packaged or workspace Windows backend on CPU and CUDA with disposable data."""
 import argparse
 import json
 import math
@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.request import Request, urlopen
@@ -15,25 +16,28 @@ ROOT = Path(__file__).resolve().parents[1]
 RELEASE = ROOT / "src-tauri/target/release"
 
 
-def prepare(device, work, release):
+def prepare(device, work, release, *, workspace=False):
     images = work / "images"
     images.mkdir()
-    samples = release / "_internal/insightface/data/images"
+    packages = Path(sys.prefix) / "Lib/site-packages" if workspace else release / "_internal"
+    samples = packages / "insightface/data/images"
     shutil.copy(samples / "t1.jpg", images)
     shutil.copy(samples / "t1.jpg", images / "copy.jpg")
     shutil.copy(samples / "mask_blue.jpg", images)
-    config = (release / "_internal/config.yaml").read_text(encoding="utf-8")
+    config_path = ROOT / "backend/config.yaml" if workspace else release / "_internal/config.yaml"
+    config = config_path.read_text(encoding="utf-8")
     config, count = re.subn(r"prefer_gpu: (true|false)", "prefer_gpu: " + str(device == "cuda").lower(), config)
     assert count == 1
     (work / "config.yaml").write_text(config, encoding="utf-8")
 
 
-def verify(device, work, release, *, models=None, restart=False):
+def verify(device, work, release, *, models=None, restart=False, workspace=False):
     images = work / "images"
-    models = models or release / "models"
+    models = models or (ROOT / "data/models" if workspace else release / "models")
+    weights = ROOT / "data/grouping/weights" if workspace else models / "grouping/weights"
     env = dict(os.environ, HF_HUB_OFFLINE="1", NO_ALBUMENTATIONS_UPDATE="1",
                GALLERY_DATA_DIR=str(work), GALLERY_MODELS_DIR=str(models),
-               GALLERY_GROUPING_WEIGHTS=str(models / "grouping/weights"))
+               GALLERY_GROUPING_WEIGHTS=str(weights))
     if device == "cpu":
         env["CUDA_VISIBLE_DEVICES"] = "-1"
     log = work / "backend.log"
@@ -48,8 +52,9 @@ def verify(device, work, release, *, models=None, restart=False):
             return response.read()
 
     with log.open("w") as stream:
+        command = [sys.executable, "-m", "backend.main"] if workspace else [release / "gallery-backend.exe"]
         proc = subprocess.Popen(
-            [release / "gallery-backend.exe", "--host", "127.0.0.1", "--port", "0",
+            [*command, "--host", "127.0.0.1", "--port", "0",
              "--data-dir", work, "--parent-pid", str(os.getpid())],
             env=env, stdout=stream, stderr=subprocess.STDOUT,
         )
@@ -72,7 +77,7 @@ def verify(device, work, release, *, models=None, restart=False):
                 time.sleep(.3)
             provider = device.upper() + "ExecutionProvider"
             assert health["db_ready"] and health["hardware"]["onnx_provider"] == provider, health
-            assert health["version"] == "2.9.0", health
+            assert health["version"] == "3.0.0", health
             if restart:
                 saved = json.loads((work / "expected.json").read_text())
                 assert json.loads(request("/api/settings"))["scenes"]["batch_size_gpu"] == saved["batch"]
@@ -81,9 +86,10 @@ def verify(device, work, release, *, models=None, restart=False):
                 picks = json.loads(request(f"/api/photos?favorite=true&album_id={saved['album_id']}"))
                 assert picks["total"] == 1 and picks["items"][0]["id"] == saved["id"]
                 assert request(saved["thumb"]).startswith(b"RIFF")
-                assert (images / "t1.jpg").read_bytes() == (release / "_internal/insightface/data/images/t1.jpg").read_bytes()
+                packages = Path(sys.prefix) / "Lib/site-packages" if workspace else release / "_internal"
+                assert (images / "t1.jpg").read_bytes() == (packages / "insightface/data/images/t1.jpg").read_bytes()
                 assert (images / "copy.jpg").read_bytes() == (images / "t1.jpg").read_bytes()
-                assert (images / "mask_blue.jpg").read_bytes() == (release / "_internal/insightface/data/images/mask_blue.jpg").read_bytes()
+                assert (images / "mask_blue.jpg").read_bytes() == (packages / "insightface/data/images/mask_blue.jpg").read_bytes()
                 request("/api/shutdown", {})
                 assert proc.wait(30) == 0
                 print(device, "PASS restart, settings, album, favorite, photo IDs, preview and original bytes", flush=True)
@@ -103,6 +109,10 @@ def verify(device, work, release, *, models=None, restart=False):
                 raise RuntimeError("Indexing did not finish")
             faces = next(line for line in output().splitlines() if "Face detection stage finished" in line)
             assert faces.count(provider) == 5 and re.search(r"faces=[1-9]", faces), faces
+            people = json.loads(request("/api/people"))
+            review = json.loads(request("/api/people/review-pairs?minimum=1"))
+            assert review["membership_version"] == people["membership_version"]
+            assert not review["items"], "All profiles in this group photo appear together"
             assert "device=" + device in next(line for line in output().splitlines() if "Scene CLIP stage finished" in line)
             result = json.loads(request("/api/search?q=person&filename=t1.jpg"))
             item, = result["items"]
@@ -136,6 +146,12 @@ def verify(device, work, release, *, models=None, restart=False):
             print(output()[-3500:])
             raise
         finally:
+            if proc.poll() is None and 'url' in locals():
+                try:
+                    request("/api/shutdown", {})
+                    proc.wait(30)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(15)
@@ -143,6 +159,7 @@ def verify(device, work, release, *, models=None, restart=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--workspace", action="store_true", help="Use this Python environment and local weights")
     parser.add_argument("--release", type=Path, default=RELEASE)
     parser.add_argument("--models", type=Path, help="Separate staged weights directory before Tauri bundling")
     parser.add_argument("--device", choices=("cpu", "cuda", "both"), default="both")
@@ -154,6 +171,6 @@ if __name__ == "__main__":
     for mode in (("cpu", "cuda") if args.device == "both" else (args.device,)):
         with tempfile.TemporaryDirectory(dir=build) as directory:
             work = Path(directory)
-            prepare(mode, work, release)
-            verify(mode, work, release, models=models)
-            verify(mode, work, release, models=models, restart=True)
+            prepare(mode, work, release, workspace=args.workspace)
+            verify(mode, work, release, models=models, workspace=args.workspace)
+            verify(mode, work, release, models=models, restart=True, workspace=args.workspace)

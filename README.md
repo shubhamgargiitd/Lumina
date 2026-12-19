@@ -2,7 +2,7 @@
 
 Local, offline desktop photo gallery application built with **Tauri v2**, **React + TypeScript + Tailwind CSS**, and a **Python FastAPI + SQLite (WAL)** AI indexing backend.
 
-For the existing Windows workspace, open **Lumina-V2.9.exe**. See [the desktop guide](DESKTOP.md) for album and favorite workflows, comparison, visual search, viewer shortcuts, backups and standalone packaging.
+For the existing Windows workspace, open **Lumina-V3.0.exe**. See [the desktop guide](DESKTOP.md) for People suggestions, visibility settings, album and favorite workflows, comparison, visual search, viewer shortcuts, backups and standalone packaging.
 
 ## Features
 - **Incremental Indexing (`backend/ingest.py`, `backend/db.py`):** SHA-256 deduplication skips unchanged files, safely ignores corrupt images/missing EXIF, and caches `300px` WebP thumbnails.
