@@ -7,6 +7,16 @@ __pycache__/
 
 # Runtime data & cached ML weights
 data/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.onnx
+*.safetensors
 
 # Node / Frontend
 /node_modules/
