@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
+import inspect
 import logging
 import os
 import queue
@@ -11,7 +13,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from backend.config import AppConfig
 from backend.db import Database
@@ -20,6 +22,7 @@ from backend.models import ProgressEvent, ProgressStats
 from backend.pipelines.faces import run_face_pipeline
 from backend.pipelines.locations import run_location_pipeline
 from backend.pipelines.scenes import run_scene_pipeline
+from backend.services.cache_store import PersistentCacheStore
 from backend.services.job_recovery import JobRecoveryStore, PersistedScanJob, stage_should_run
 from backend.watcher import FolderWatcher
 
@@ -28,6 +31,16 @@ logger = logging.getLogger(__name__)
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _supports_kwarg(fn: object, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
 
 class ProgressBroadcaster:
@@ -110,6 +123,7 @@ class ScanJob:
     job_id: str
     folder_id: Optional[int] = None
     recluster_only: bool = False
+    verify_hashes: bool = False
     resume_stage: str = "queued"
     completed_folder_ids: Tuple[int, ...] = ()
     grouping_failed: bool = False
@@ -125,6 +139,8 @@ class BackgroundWorker:
         config: AppConfig,
         broadcaster: ProgressBroadcaster,
         models_dir: Optional[Path] = None,
+        cache_store: Optional[PersistentCacheStore] = None,
+        on_job_start: Optional[Callable[[], None]] = None,
     ) -> None:
         self.db = db
         self.data_dir = data_dir
@@ -132,6 +148,8 @@ class BackgroundWorker:
         self.models_dir = models_dir or (Path(env_models) if env_models else data_dir / "models")
         self.config = config
         self.broadcaster = broadcaster
+        self.cache_store = cache_store
+        self._on_job_start = on_job_start
         self._queue: queue.Queue[Optional[ScanJob]] = queue.Queue()
         self._stop_event = threading.Event()
         self._active_lock = threading.RLock()
@@ -250,7 +268,10 @@ class BackgroundWorker:
             return self._queued_job_ids[0] if self._queued_job_ids else None
 
     def enqueue_scan(
-        self, folder_id: Optional[int] = None, recluster_only: bool = False
+        self,
+        folder_id: Optional[int] = None,
+        recluster_only: bool = False,
+        verify_hashes: bool = False,
     ) -> str:
         should_announce = False
         job_id: str
@@ -262,11 +283,16 @@ class BackgroundWorker:
                     and existing.resume_stage == "queued"
                     and existing.folder_id == folder_id
                     and existing.recluster_only == recluster_only
+                    and existing.verify_hashes == verify_hashes
                 ):
                     return existing.job_id
 
-            persisted = self._job_store.find_queued_job(
-                folder_id=folder_id, recluster_only=recluster_only
+            persisted = (
+                None
+                if verify_hashes
+                else self._job_store.find_queued_job(
+                    folder_id=folder_id, recluster_only=recluster_only
+                )
             )
             if persisted is not None and persisted.job_id != self._active_job_id:
                 job = self._job_from_persisted(persisted)
@@ -284,7 +310,10 @@ class BackgroundWorker:
                     job_id, folder_id=folder_id, recluster_only=recluster_only
                 )
                 job = ScanJob(
-                    job_id=job_id, folder_id=folder_id, recluster_only=recluster_only
+                    job_id=job_id,
+                    folder_id=folder_id,
+                    recluster_only=recluster_only,
+                    verify_hashes=verify_hashes,
                 )
                 self._queued_job_ids.append(job_id)
                 self._queued_jobs[job_id] = job
@@ -413,6 +442,12 @@ class BackgroundWorker:
         if self._stop_event.is_set():
             return None
 
+        if self._on_job_start is not None:
+            try:
+                self._on_job_start()
+            except Exception as exc:
+                logger.warning("Job start callback failed (%s)", type(exc).__name__)
+
         stats = ProgressStats()
         offline_folder_count = 0
         target_folder: Optional[dict] = None
@@ -487,6 +522,8 @@ class BackgroundWorker:
                 def on_ingest_progress(
                     cur: int, tot: int, msg: str, summary: IngestSummary
                 ) -> None:
+                    if self._stop_event.is_set():
+                        raise InterruptedError("Gallery closing")
                     cur_stats = ProgressStats(
                         new_photos=stats.new_photos + summary.new_photos,
                         skipped_photos=stats.skipped_photos + summary.skipped_photos,
@@ -505,12 +542,17 @@ class BackgroundWorker:
                     )
 
                 try:
+                    ingest_kwargs: Dict[str, object] = {"progress_cb": on_ingest_progress}
+                    if _supports_kwarg(ingest_folder, "stop_event"):
+                        ingest_kwargs["stop_event"] = self._stop_event
+                    if job.verify_hashes and _supports_kwarg(ingest_folder, "verify_hashes"):
+                        ingest_kwargs["verify_hashes"] = True
                     summary = ingest_folder(
                         self.db,
                         folder,
                         self.data_dir,
                         self.config.ingestion,
-                        progress_cb=on_ingest_progress,
+                        **ingest_kwargs,  # type: ignore[arg-type]
                     )
                     stats.new_photos += summary.new_photos
                     stats.skipped_photos += summary.skipped_photos
@@ -560,9 +602,20 @@ class BackgroundWorker:
 
             on_grouping("Looking for similar photos")
             try:
-                if not rebuild(
-                    self.db, self.data_dir, self.config.hardware.prefer_gpu, on_grouping
-                ):
+                rebuild_kwargs: Dict[str, object] = {}
+                if self.cache_store is not None and _supports_kwarg(rebuild, "cache_store"):
+                    rebuild_kwargs["cache_store"] = self.cache_store
+                grouping_section = getattr(self.db, "grouping_section", None)
+                grouping_ctx = grouping_section() if callable(grouping_section) else nullcontext()
+                with grouping_ctx:
+                    ok = rebuild(
+                        self.db,
+                        self.data_dir,
+                        self.config.hardware.prefer_gpu,
+                        on_grouping,
+                        **rebuild_kwargs,  # type: ignore[arg-type]
+                    )
+                if not ok:
                     note = " · Exact copies only (grouping models missing)"
             except InterruptedError:
                 if self._stop_event.is_set():
@@ -615,13 +668,18 @@ class BackgroundWorker:
                 )
 
             try:
+                face_kwargs: Dict[str, object] = {"progress_cb": on_face_progress}
+                if self.cache_store is not None and _supports_kwarg(
+                    run_face_pipeline, "cache_store"
+                ):
+                    face_kwargs["cache_store"] = self.cache_store
                 face_res = run_face_pipeline(
                     self.db,
                     self.data_dir,
                     self.models_dir,
                     self.config.faces,
                     self.config.hardware,
-                    progress_cb=on_face_progress,
+                    **face_kwargs,  # type: ignore[arg-type]
                 )
             except InterruptedError:
                 if self._stop_event.is_set():
@@ -682,13 +740,18 @@ class BackgroundWorker:
                 )
 
             try:
+                scene_kwargs: Dict[str, object] = {"progress_cb": on_scene_progress}
+                if self.cache_store is not None and _supports_kwarg(
+                    run_scene_pipeline, "cache_store"
+                ):
+                    scene_kwargs["cache_store"] = self.cache_store
                 run_scene_pipeline(
                     self.db,
                     self.data_dir,
                     self.models_dir,
                     self.config.scenes,
                     self.config.hardware,
-                    progress_cb=on_scene_progress,
+                    **scene_kwargs,  # type: ignore[arg-type]
                 )
             except InterruptedError:
                 if self._stop_event.is_set():

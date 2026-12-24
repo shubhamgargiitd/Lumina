@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  ArrowLeft,
   Check,
   Heart,
   ImageOff,
@@ -10,35 +9,20 @@ import {
   Loader2,
   MapPin,
   RotateCcw,
-  Scissors,
   Sparkles,
   X,
 } from "lucide-react";
-import {
-  editStack,
-  fetchPhotos,
-  fetchStackCovers,
-  fetchStackReviewSuggestions,
-  mergePhotosIntoStack,
-  removeStackOutlier,
-  resolveStackReviewSuggestion,
-  searchPhotos,
-  splitWrongStack,
-  undoLastStackCorrection,
-} from "../api/client";
-import type {
-  CoverCandidateScore,
-  PhotoFilter,
-  PhotoSummary,
-  StackCoversCompareResponse,
-  StackReviewSuggestion,
-} from "../api/types";
+import { fetchPhotos, searchPhotos } from "../api/client";
+import type { PhotoFilter, PhotoSummary } from "../api/types";
 
+import { isAbortError } from "../hooks/progressUtils";
 import { usePhotoSelection } from "../hooks/usePhotoSelection";
+import { useStackActions } from "../hooks/useStackActions";
 import { ComparePhotos } from "./ComparePhotos";
 import { EmptyGallery } from "./EmptyGallery";
 import { Dialog } from "./LibraryDialogs";
 import { GridToolbar, SelectionToolbar, type GridActions, type GridPreferences } from "./GridToolbar";
+import { StackCoverComparePanel, StackHeaderBar, StackReviewPanel } from "./StackPanels";
 import { displayDate, favoriteOf } from "./libraryUtils";
 import { gridLayout, observeGridWidth } from "./gridLayout";
 
@@ -92,169 +76,63 @@ export function PhotoGrid({
   useEffect(() => {
     setOnly(false);
   }, [filter, grouped]);
-  const [saving, setSaving] = useState(false);
   const [confirmCombine, setConfirmCombine] = useState(false);
   const [problem, setProblem] = useState("");
-  const [canUndoStack, setCanUndoStack] = useState(false);
-  const [reviewSuggestions, setReviewSuggestions] = useState<StackReviewSuggestion[]>([]);
   const [reviewOpen, setReviewOpen] = useState(false);
-  const [coverData, setCoverData] = useState<StackCoversCompareResponse | null>(null);
   const [compareCoversOpen, setCompareCoversOpen] = useState(false);
   const returnTop = useRef(0);
   const restoreScroll = useRef(false);
   const stack = grouped ? opened : null;
   const stackId = stack?.stack_id ?? undefined;
+
+  const back = useCallback(() => {
+    restoreScroll.current = true;
+    setOpened(null);
+    setProblem("");
+  }, []);
+
+  const {
+    saving,
+    canUndoStack,
+    reviewSuggestions,
+    coverData,
+    setCoverData,
+    coverByPhotoId,
+    updateStack,
+    handleRemoveOutlier,
+    handleSplitStack,
+    handleUndoStack,
+    handleCombineIds,
+    handleResolveSuggestion,
+  } = useStackActions({
+    baseUrl,
+    grouped,
+    stackId,
+    refreshKey,
+    onChange,
+    onExitStack: back,
+    onProblem: setProblem,
+  });
+
   useEffect(() => {
     setOpened(null);
     setProblem("");
     setComparing(false);
     setCoverData(null);
     setCompareCoversOpen(false);
-  }, [filter, search, grouped]);
-
-  useEffect(() => {
-    if (!stackId) {
-      setCoverData(null);
-      return;
-    }
-    let active = true;
-    fetchStackCovers(baseUrl, stackId)
-      .then((res) => {
-        if (active) setCoverData(res);
-      })
-      .catch(() => {
-        if (active) setCoverData(null);
-      });
-    return () => {
-      active = false;
-    };
-  }, [baseUrl, stackId, refreshKey]);
-
-  const coverByPhotoId = useMemo(() => {
-    const map = new Map<number, CoverCandidateScore>();
-    for (const item of coverData?.items ?? []) {
-      map.set(item.photo_id, item);
-    }
-    return map;
-  }, [coverData]);
-
-  useEffect(() => {
-    if (!grouped) return;
-    let active = true;
-    fetchStackReviewSuggestions(baseUrl)
-      .then((res) => {
-        if (!active) return;
-        setReviewSuggestions(res.items);
-        setCanUndoStack(res.can_undo_correction);
-      })
-      .catch(() => {
-        if (active) setReviewSuggestions([]);
-      });
-    return () => {
-      active = false;
-    };
-  }, [baseUrl, grouped, refreshKey]);
-
-  function back() {
-    restoreScroll.current = true;
-    setOpened(null);
-    setProblem("");
-  }
-  async function update(change: {cover: number} | {expanded: boolean} | {resetCover: boolean}) {
-    if (!stackId || saving) return;
-    setSaving(true);
-    try {
-      await editStack(baseUrl, stackId, change);
-      if ("expanded" in change) {
-        back();
-      }
-      onChange();
-    } catch (err) {
-      setProblem(err instanceof Error ? err.message : "Could not update this stack.");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleRemoveOutlier(photoId: number) {
-    if (!stackId || saving) return;
-    setSaving(true);
-    setProblem("");
-    try {
-      await removeStackOutlier(baseUrl, stackId, photoId);
-      back();
-      onChange();
-    } catch (err) {
-      setProblem(err instanceof Error ? err.message : "Could not remove photo from stack.");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleSplitStack() {
-    if (!stackId || saving) return;
-    setSaving(true);
-    setProblem("");
-    try {
-      await splitWrongStack(baseUrl, stackId);
-      back();
-      onChange();
-    } catch (err) {
-      setProblem(err instanceof Error ? err.message : "Could not split stack.");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleUndoStack() {
-    if (saving) return;
-    setSaving(true);
-    setProblem("");
-    try {
-      await undoLastStackCorrection(baseUrl);
-      if (stackId) back();
-      onChange();
-    } catch (err) {
-      setProblem(err instanceof Error ? err.message : "Could not undo stack correction.");
-    } finally {
-      setSaving(false);
-    }
-  }
+  }, [filter, search, grouped, setComparing, setCoverData]);
 
   async function handleCombineSelected() {
     const combineIds = Array.from(selection.selected.keys());
     if (combineIds.length < 2 || saving) return;
     setConfirmCombine(false);
-    setSaving(true);
-    setProblem("");
-    try {
-      await mergePhotosIntoStack(baseUrl, { photoIds: combineIds, groupType: "similar_stack" });
-      selection.reset();
-      onChange();
-    } catch (err) {
-      setProblem(err instanceof Error ? err.message : "Could not combine selected photos.");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleResolveSuggestion(sugId: number, action: "accept" | "dismiss" | "reject") {
-    if (saving) return;
-    setSaving(true);
-    setProblem("");
-    try {
-      await resolveStackReviewSuggestion(baseUrl, sugId, action);
-      onChange();
-    } catch (err) {
-      setProblem(err instanceof Error ? err.message : "Could not update stack suggestion.");
-    } finally {
-      setSaving(false);
-    }
+    await handleCombineIds(combineIds, selection.reset);
   }
 
   const itemsRef = useRef<Map<number, PhotoSummary>>(new Map());
   const requestedPagesRef = useRef<Set<number>>(new Set());
   const inFlightPromisesRef = useRef<Map<number, Promise<void>>>(new Map());
+  const queryAbortRef = useRef<AbortController | null>(null);
 
   const queryKey = useMemo(
     () =>
@@ -290,6 +168,7 @@ export function PhotoGrid({
       requestedPagesRef.current.add(pageIndex);
 
       const inFlight = inFlightPromisesRef.current;
+      const signal = queryAbortRef.current?.signal;
       const promise = (async () => {
         try {
           const useSemanticSearch = Boolean(
@@ -302,6 +181,7 @@ export function PhotoGrid({
                 limit: PAGE_SIZE,
                 sort: "relevance",
                 filter,
+                signal,
               })
             : await fetchPhotos(baseUrl, {
                 grouped, stackId, stacksOnly: stacksOnly && !stackId,
@@ -310,8 +190,9 @@ export function PhotoGrid({
                 sort,
                 search,
                 filter,
+                signal,
               });
-          if (activeKeyRef.current !== expectedKey || inFlight !== inFlightPromisesRef.current) return;
+          if (signal?.aborted || activeKeyRef.current !== expectedKey || inFlight !== inFlightPromisesRef.current) return;
           setTotal(res.total);
           if (!stackId && pageIndex === 0) {
             setCount("stack_count" in res ? res.stack_count : 0);
@@ -321,12 +202,13 @@ export function PhotoGrid({
           });
           setItemsVersion((v) => v + 1);
         } catch (err) {
+          if (signal?.aborted || isAbortError(err)) return;
           if (activeKeyRef.current === expectedKey && inFlight === inFlightPromisesRef.current) {
             setError(err instanceof Error ? err.message : "Could not load photos");
           }
         } finally {
           inFlight.delete(pageIndex);
-          if (activeKeyRef.current === expectedKey && inFlight === inFlightPromisesRef.current) {
+          if (!signal?.aborted && activeKeyRef.current === expectedKey && inFlight === inFlightPromisesRef.current) {
             setInitialLoading(false);
           }
         }
@@ -340,6 +222,9 @@ export function PhotoGrid({
 
   // Reset cache and fetch page 0 when query changes
   useEffect(() => {
+    queryAbortRef.current?.abort();
+    const controller = new AbortController();
+    queryAbortRef.current = controller;
     itemsRef.current = new Map();
     requestedPagesRef.current = new Set();
     inFlightPromisesRef.current = new Map();
@@ -351,6 +236,12 @@ export function PhotoGrid({
       scrollRef.current.scrollTop = 0;
     }
     void loadPage(0, queryKey);
+    return () => {
+      controller.abort();
+      if (queryAbortRef.current === controller) {
+        queryAbortRef.current = null;
+      }
+    };
   }, [queryKey, loadPage]);
 
   const rowVirtualizer = useVirtualizer({
@@ -479,150 +370,37 @@ export function PhotoGrid({
         )}
       </div>}
     {grouped && !stack && !selection.enabled && reviewOpen && reviewSuggestions.length > 0 && (
-      <div className="mx-6 my-2 max-h-[32vh] shrink-0 overflow-y-auto rounded-xl border border-amber-500/30 bg-zinc-900/90 p-3 text-xs">
-        <div className="mb-2 flex items-center justify-between">
-          <span className="font-medium text-amber-200">
-            Uncertain stack suggestions (kept ungrouped until confirmed)
-          </span>
-          <button type="button" onClick={() => setReviewOpen(false)} className="text-zinc-400 hover:text-white cursor-pointer">
-            <X size={14} />
-          </button>
-        </div>
-        <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-          {reviewSuggestions.map((sug) => (
-            <div key={sug.id} className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <img src={`${baseUrl}${sug.left_thumbnail_url}`} alt={sug.left_file_name} className="h-10 w-10 rounded object-cover" />
-                <img src={`${baseUrl}${sug.right_thumbnail_url}`} alt={sug.right_file_name} className="h-10 w-10 rounded object-cover" />
-                <div className="min-w-0">
-                  <div className="truncate font-medium text-zinc-200">{sug.left_file_name} & {sug.right_file_name}</div>
-                  <div className="truncate text-[11px] text-zinc-400">{sug.reason}</div>
-                </div>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                <button type="button" disabled={saving} onClick={() => void handleResolveSuggestion(sug.id, "accept")}
-                  className="rounded bg-indigo-600 px-2 py-1 text-[11px] text-white hover:bg-indigo-500 cursor-pointer">Combine</button>
-                <button type="button" disabled={saving} onClick={() => void handleResolveSuggestion(sug.id, "reject")}
-                  className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 cursor-pointer">Separate</button>
-                <button type="button" disabled={saving} onClick={() => void handleResolveSuggestion(sug.id, "dismiss")}
-                  className="rounded px-1.5 py-1 text-[11px] text-zinc-500 hover:text-zinc-200 cursor-pointer">Later</button>
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
+      <StackReviewPanel
+        baseUrl={baseUrl}
+        suggestions={reviewSuggestions}
+        saving={saving}
+        onClose={() => setReviewOpen(false)}
+        onResolve={(sugId, action) => void handleResolveSuggestion(sugId, action)}
+      />
     )}
-    {stack && !selection.enabled && <div className="flex flex-wrap items-center gap-3 border-b border-zinc-800 px-6 py-3 text-sm">
-      <button onClick={back} className="flex items-center gap-2 text-indigo-300 hover:text-white cursor-pointer">
-        <ArrowLeft size={16}/> Photos
-      </button>
-      <strong>{stack.stack_kind === "exact" ? "Exact copies" : stack.stack_kind === "near_duplicate" ? "Edited copies" : "Similar shots"}</strong>
-      <span className="text-zinc-400">{total} photos</span>
-      {stack.stack_reason && (
-        <span className="rounded-md bg-zinc-900 px-2 py-0.5 text-xs text-zinc-400 ring-1 ring-zinc-800">
-          {stack.stack_reason}
-        </span>
-      )}
-      <div className="ml-auto flex flex-wrap items-center gap-2">
-        {coverData && coverData.items.length > 0 && (
-          <button
-            type="button"
-            onClick={() => setCompareCoversOpen((v) => !v)}
-            className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-950/30 px-2.5 py-1.5 text-xs text-indigo-200 hover:bg-indigo-900/40 cursor-pointer"
-          >
-            <Sparkles size={13} /> {compareCoversOpen ? "Hide comparison" : "Compare covers"}
-          </button>
-        )}
-        {coverData?.has_manual_override && (
-          <button
-            type="button"
-            disabled={saving}
-            onClick={() => void update({ resetCover: true })}
-            className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
-          >
-            <RotateCcw size={13} /> Reset cover
-          </button>
-        )}
-        {canUndoStack && (
-          <button type="button" disabled={saving} onClick={() => void handleUndoStack()}
-            className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer">
-            <RotateCcw size={13} /> Undo
-          </button>
-        )}
-        <button type="button" disabled={saving} onClick={() => void handleSplitStack()}
-          className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-950/30 px-2.5 py-1.5 text-xs text-rose-200 hover:bg-rose-900/40 cursor-pointer">
-          <Scissors size={13} /> Split stack
-        </button>
-        <button className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs hover:bg-zinc-700 cursor-pointer"
-          disabled={saving} onClick={() => void update({expanded: !stack.expanded})}>
-          {stack.expanded ? "Regroup" : "Ungroup"}
-        </button>
-      </div>
-    </div>}
+    {stack && !selection.enabled && (
+      <StackHeaderBar
+        stack={stack}
+        total={total}
+        coverData={coverData}
+        compareCoversOpen={compareCoversOpen}
+        canUndoStack={canUndoStack}
+        saving={saving}
+        onBack={back}
+        onToggleCompareCovers={() => setCompareCoversOpen((v) => !v)}
+        onResetCover={() => void updateStack({ resetCover: true })}
+        onUndoStack={() => void handleUndoStack()}
+        onSplitStack={() => void handleSplitStack()}
+        onToggleExpanded={() => void updateStack({ expanded: !stack.expanded })}
+      />
+    )}
     {stack && !selection.enabled && compareCoversOpen && coverData && (
-      <div className="mx-6 my-2 max-h-[32vh] shrink-0 overflow-y-auto rounded-xl border border-indigo-500/30 bg-zinc-900/90 p-3 text-xs">
-        <div className="mb-2 flex items-center justify-between text-zinc-300">
-          <span className="font-medium">
-            Cover quality comparison ({coverData.scorer_version})
-          </span>
-          <span className="text-[11px] text-zinc-500">
-            {coverData.has_manual_override
-              ? "Manual pin active (always takes precedence)"
-              : "Automatic best-shot recommendation active"}
-          </span>
-        </div>
-        <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
-          {coverData.items.map((cand) => (
-            <div
-              key={cand.photo_id}
-              className={`flex items-center gap-2.5 rounded-lg border p-2 ${
-                cand.is_pinned_cover
-                  ? "border-emerald-500/50 bg-emerald-950/20"
-                  : cand.is_recommended_cover
-                  ? "border-indigo-500/40 bg-indigo-950/20"
-                  : "border-zinc-800 bg-zinc-950/60"
-              }`}
-            >
-              <img
-                src={`${baseUrl}${cand.thumbnail_url}`}
-                alt={cand.file_name}
-                className="h-12 w-12 shrink-0 rounded object-cover"
-              />
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="truncate font-medium text-zinc-200">{cand.file_name}</span>
-                  {cand.is_pinned_cover && (
-                    <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                      Pinned
-                    </span>
-                  )}
-                  {cand.is_recommended_cover && (
-                    <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] text-indigo-300">
-                      Best
-                    </span>
-                  )}
-                </div>
-                <div className="text-[11px] text-zinc-400">
-                  Score {cand.total_score.toFixed(2)} · Sharp {cand.sharpness.toFixed(1)} · Noise {cand.noise_penalty.toFixed(2)}
-                </div>
-                <div className="truncate text-[10px] text-zinc-500">
-                  {cand.reasons.join(" · ")}
-                </div>
-              </div>
-              {!cand.is_pinned_cover && (
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => void update({ cover: cand.photo_id })}
-                  className="shrink-0 rounded bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-indigo-600 cursor-pointer"
-                >
-                  Pin
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
-      </div>
+      <StackCoverComparePanel
+        baseUrl={baseUrl}
+        coverData={coverData}
+        saving={saving}
+        onPinCover={(photoId) => void updateStack({ cover: photoId })}
+      />
     )}
     <div ref={observeGrid} className="gallery-scroll min-h-0 flex-1 w-full overflow-y-auto px-6 pb-5 pt-1">
       <div
@@ -730,7 +508,7 @@ export function PhotoGrid({
                           <button
                             type="button"
                             disabled={saving || isPinned || (isCurrentCover && !coverData?.has_manual_override)}
-                            onClick={() => void update({cover: photo.id})}
+                            onClick={() => void updateStack({cover: photo.id})}
                             className="flex items-center gap-1 rounded-lg bg-black/75 px-2 py-1 text-xs text-white hover:bg-indigo-600 disabled:bg-indigo-600 cursor-pointer"
                           >
                             {isPinned ? (

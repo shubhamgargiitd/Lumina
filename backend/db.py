@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -10,7 +11,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from backend.photo_filters import LibraryFilters, photo_predicates
+from backend.photo_filters import LibraryFilters, fts_match_expr, photo_predicates
 
 
 def utc_now_iso() -> str:
@@ -86,6 +87,7 @@ CREATE TABLE IF NOT EXISTS photos (
     width                INTEGER,
     height               INTEGER,
     taken_at             TEXT,
+    captured_iso         TEXT,
     effective_at         TEXT NOT NULL,
     camera_make          TEXT,
     camera_model         TEXT,
@@ -258,23 +260,35 @@ CREATE TABLE IF NOT EXISTS face_assignment_history (
     created_at                 TEXT NOT NULL,
     undone_at                  TEXT
 );
-CREATE TABLE IF NOT EXISTS photo_hashes (
-    photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
-    phash TEXT NOT NULL
-);
 
 CREATE INDEX IF NOT EXISTS idx_photos_sha256 ON photos(sha256);
 CREATE TABLE IF NOT EXISTS stack_members (
-    photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
-    digest TEXT NOT NULL, stack_id TEXT NOT NULL, kind TEXT NOT NULL, score REAL NOT NULL,
-    reason TEXT
+    photo_id   INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    digest     TEXT NOT NULL,
+    stack_id   TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    score      REAL NOT NULL,
+    reason     TEXT,
+    is_cover   INTEGER NOT NULL DEFAULT 0,
+    stack_size INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_stack ON stack_members(stack_id);
+CREATE INDEX IF NOT EXISTS idx_stack_members_cover
+    ON stack_members(stack_id, stack_size)
+    WHERE is_cover = 1;
+CREATE TABLE IF NOT EXISTS stack_dirty (
+    stack_id TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS stack_preferences (
     stack_id TEXT PRIMARY KEY, cover INTEGER, expanded INTEGER NOT NULL DEFAULT 0,
     cover_photo_key TEXT, member_keys_json TEXT
 );
 CREATE TABLE IF NOT EXISTS stack_snapshot (signature TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS scene_snapshot (
+    signature    TEXT PRIMARY KEY,
+    themes_count INTEGER NOT NULL DEFAULT 0,
+    categorized  INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS stack_overrides (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     sequence         INTEGER NOT NULL,
@@ -335,6 +349,166 @@ CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_cluster_id);
 CREATE INDEX IF NOT EXISTS idx_photo_cat_name ON photo_categories(category_name, score DESC);
 """
 
+FTS_TABLE_SQL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS photos_fts USING fts5(
+    file_name,
+    camera_make,
+    camera_model,
+    lens_model,
+    scene_category,
+    tokenize='trigram case_sensitive 0'
+)
+"""
+
+FTS_BACKFILL_SQL = """
+INSERT INTO photos_fts(
+    rowid, file_name, camera_make, camera_model, lens_model, scene_category
+)
+SELECT
+    id,
+    replace(replace(COALESCE(file_name, ''), 'ß', 'ss'), 'ẞ', 'ss'),
+    replace(replace(COALESCE(camera_make, ''), 'ß', 'ss'), 'ẞ', 'ss'),
+    replace(replace(COALESCE(camera_model, ''), 'ß', 'ss'), 'ẞ', 'ss'),
+    replace(replace(COALESCE(lens_model, ''), 'ß', 'ss'), 'ẞ', 'ss'),
+    replace(replace(COALESCE(scene_category, ''), 'ß', 'ss'), 'ẞ', 'ss')
+FROM photos
+"""
+
+# Kept separate from SCHEMA_SQL because trigger bodies contain semicolons.
+TRIGGERS_SQL: Tuple[str, ...] = (
+    """
+    CREATE TRIGGER IF NOT EXISTS tr_stack_members_ai
+    AFTER INSERT ON stack_members
+    BEGIN
+        INSERT OR IGNORE INTO stack_dirty(stack_id) VALUES (NEW.stack_id);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS tr_stack_members_ad
+    AFTER DELETE ON stack_members
+    BEGIN
+        INSERT OR IGNORE INTO stack_dirty(stack_id) VALUES (OLD.stack_id);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS tr_stack_members_au
+    AFTER UPDATE OF stack_id, digest, score ON stack_members
+    BEGIN
+        INSERT OR IGNORE INTO stack_dirty(stack_id) VALUES (OLD.stack_id);
+        INSERT OR IGNORE INTO stack_dirty(stack_id) VALUES (NEW.stack_id);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS tr_stack_prefs_ai
+    AFTER INSERT ON stack_preferences
+    BEGIN
+        INSERT OR IGNORE INTO stack_dirty(stack_id) VALUES (NEW.stack_id);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS tr_stack_prefs_au
+    AFTER UPDATE OF cover ON stack_preferences
+    BEGIN
+        INSERT OR IGNORE INTO stack_dirty(stack_id) VALUES (NEW.stack_id);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS tr_stack_prefs_ad
+    AFTER DELETE ON stack_preferences
+    BEGIN
+        INSERT OR IGNORE INTO stack_dirty(stack_id) VALUES (OLD.stack_id);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS tr_photos_bd_stack
+    BEFORE DELETE ON photos
+    BEGIN
+        INSERT OR IGNORE INTO stack_dirty(stack_id)
+        SELECT stack_id FROM stack_members WHERE photo_id = OLD.id;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS tr_photos_au_stack
+    AFTER UPDATE OF sha256, ingest_status ON photos
+    WHEN OLD.sha256 IS NOT NEW.sha256 OR OLD.ingest_status IS NOT NEW.ingest_status
+    BEGIN
+        INSERT OR IGNORE INTO stack_dirty(stack_id)
+        SELECT stack_id FROM stack_members WHERE photo_id = NEW.id;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS tr_photos_fts_ai
+    AFTER INSERT ON photos
+    BEGIN
+        DELETE FROM photos_fts WHERE rowid = NEW.id;
+        INSERT INTO photos_fts(
+            rowid, file_name, camera_make, camera_model, lens_model, scene_category
+        ) VALUES (
+            NEW.id,
+            replace(replace(COALESCE(NEW.file_name, ''), 'ß', 'ss'), 'ẞ', 'ss'),
+            replace(replace(COALESCE(NEW.camera_make, ''), 'ß', 'ss'), 'ẞ', 'ss'),
+            replace(replace(COALESCE(NEW.camera_model, ''), 'ß', 'ss'), 'ẞ', 'ss'),
+            replace(replace(COALESCE(NEW.lens_model, ''), 'ß', 'ss'), 'ẞ', 'ss'),
+            replace(replace(COALESCE(NEW.scene_category, ''), 'ß', 'ss'), 'ẞ', 'ss')
+        );
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS tr_photos_fts_ad
+    AFTER DELETE ON photos
+    BEGIN
+        DELETE FROM photos_fts WHERE rowid = OLD.id;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS tr_photos_fts_au
+    AFTER UPDATE OF file_name, camera_make, camera_model, lens_model, scene_category ON photos
+    BEGIN
+        DELETE FROM photos_fts WHERE rowid = OLD.id;
+        INSERT INTO photos_fts(
+            rowid, file_name, camera_make, camera_model, lens_model, scene_category
+        ) VALUES (
+            NEW.id,
+            replace(replace(COALESCE(NEW.file_name, ''), 'ß', 'ss'), 'ẞ', 'ss'),
+            replace(replace(COALESCE(NEW.camera_make, ''), 'ß', 'ss'), 'ẞ', 'ss'),
+            replace(replace(COALESCE(NEW.camera_model, ''), 'ß', 'ss'), 'ẞ', 'ss'),
+            replace(replace(COALESCE(NEW.lens_model, ''), 'ß', 'ss'), 'ẞ', 'ss'),
+            replace(replace(COALESCE(NEW.scene_category, ''), 'ß', 'ss'), 'ẞ', 'ss')
+        );
+    END
+    """,
+)
+
+
+def _has_photo_filters(
+    *,
+    folder_id: Optional[int],
+    person_id: Optional[int],
+    trip_id: Optional[int],
+    category: Optional[str],
+    scene_cluster_id: Optional[int],
+    search: Optional[str],
+    date_from: Optional[str],
+    date_to: Optional[str],
+    library: Optional[LibraryFilters],
+) -> bool:
+    if any(v is not None for v in (folder_id, person_id, trip_id, scene_cluster_id)):
+        return True
+    if any(v and v.strip() for v in (category, search, date_from, date_to)):
+        return True
+    if library is not None and (
+        library.album_id is not None
+        or library.favorite
+        or library.unfiled
+        or library.orientation is not None
+        or library.has_gps is not None
+        or library.has_faces is not None
+        or (library.filename and library.filename.strip())
+        or (library.camera and library.camera.strip())
+    ):
+        return True
+    return False
+
 
 class Database:
     """SQLite database wrapper with WAL mode, thread-local connections, and write serialization."""
@@ -348,6 +522,8 @@ class Database:
         self._write_lock = threading.Lock()
         self._clustering_lock = threading.Lock()
         self._clustering_depth = 0
+        self._grouping_lock = threading.Lock()
+        self._grouping_depth = 0
         self.init_schema()
 
     def _create_connection(self) -> sqlite3.Connection:
@@ -385,52 +561,206 @@ class Database:
                 conn.rollback()
                 raise
 
+    SCHEMA_VERSION = 4
+
+    def _reconcile_legacy_columns_and_schema(self, conn: sqlite3.Connection) -> bool:
+        """Idempotently repair missing tables/columns/indexes even if user_version is already set."""
+        legacy_migrations = {
+            "photos": {
+                "favorite": "INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0, 1))",
+                "captured_iso": "TEXT",
+                "camera_make": "TEXT", "camera_model": "TEXT",
+                "lens_model": "TEXT", "exif_json": "TEXT", "clip_embedding": "BLOB",
+                "scene_cluster_id": "INTEGER REFERENCES scene_clusters(id) ON DELETE SET NULL",
+                "trip_cluster_id": "INTEGER REFERENCES trip_clusters(id) ON DELETE SET NULL",
+                "scene_category": "TEXT", "scene_category_score": "REAL",
+                "faces_processed": "INTEGER NOT NULL DEFAULT 0",
+                "clip_processed": "INTEGER NOT NULL DEFAULT 0",
+            },
+            "person_overrides": {
+                "anchor_face_id": "INTEGER", "merged_into_anchor_face_id": "INTEGER",
+                "custom_avatar_face_id": "INTEGER", "custom_avatar_path": "TEXT",
+                "migrated_to_identity_id": "TEXT",
+            },
+            "faces": {
+                "embedding_model": "TEXT",
+                "embedding_fingerprint": "TEXT",
+                "preprocessing_version": "TEXT DEFAULT 'orig_v1'",
+                "embedding_dim": "INTEGER",
+                "eye_state": "TEXT DEFAULT 'unknown'",
+                "eye_openness": "REAL",
+                "face_sharpness": "REAL",
+            },
+            "stack_members": {
+                "reason": "TEXT",
+                "is_cover": "INTEGER NOT NULL DEFAULT 0",
+                "stack_size": "INTEGER NOT NULL DEFAULT 1",
+            },
+            "stack_preferences": {
+                "cover_photo_key": "TEXT",
+                "member_keys_json": "TEXT",
+            },
+        }
+        # Add columns before creating indexes that reference them on older/repaired galleries.
+        for table, columns in legacy_migrations.items():
+            existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if not existing:
+                continue
+            for name, definition in columns.items():
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+        for statement in SCHEMA_SQL.split(";"):
+            if statement.strip():
+                conn.execute(statement)
+        conn.execute(
+            "INSERT OR IGNORE INTO people_state (key, value) VALUES ('membership_version', '1')"
+        )
+        fts_missing = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='photos_fts'"
+            ).fetchone()
+            is None
+        )
+        conn.execute(FTS_TABLE_SQL)
+        for trigger_sql in TRIGGERS_SQL:
+            conn.execute(trigger_sql)
+        return fts_missing
+
     def init_schema(self) -> None:
         with self.write_tx() as conn:
-            # Add columns before creating indexes that reference them on older galleries.
-            migrations = {
-                "photos": {
-                    "favorite": "INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0, 1))",
-                    "lens_model": "TEXT", "exif_json": "TEXT", "clip_embedding": "BLOB",
-                    "scene_cluster_id": "INTEGER REFERENCES scene_clusters(id) ON DELETE SET NULL",
-                    "trip_cluster_id": "INTEGER REFERENCES trip_clusters(id) ON DELETE SET NULL",
-                    "scene_category": "TEXT", "scene_category_score": "REAL",
-                    "faces_processed": "INTEGER NOT NULL DEFAULT 0",
-                    "clip_processed": "INTEGER NOT NULL DEFAULT 0",
-                },
-                "person_overrides": {
-                    "anchor_face_id": "INTEGER", "merged_into_anchor_face_id": "INTEGER",
-                    "custom_avatar_face_id": "INTEGER", "custom_avatar_path": "TEXT",
-                    "migrated_to_identity_id": "TEXT",
-                },
-                "faces": {
-                    "embedding_model": "TEXT",
-                    "embedding_fingerprint": "TEXT",
-                    "preprocessing_version": "TEXT DEFAULT 'orig_v1'",
-                    "embedding_dim": "INTEGER",
-                    "eye_state": "TEXT DEFAULT 'unknown'",
-                    "eye_openness": "REAL",
-                    "face_sharpness": "REAL",
-                },
-                "stack_members": {
-                    "reason": "TEXT",
-                },
-                "stack_preferences": {
-                    "cover_photo_key": "TEXT",
-                    "member_keys_json": "TEXT",
-                },
-            }
-            for table, columns in migrations.items():
-                existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
-                for name, definition in columns.items():
-                    if existing and name not in existing:
-                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
-            for statement in SCHEMA_SQL.split(";"):
-                if statement.strip():
-                    conn.execute(statement)
-            conn.execute(
-                "INSERT OR IGNORE INTO people_state (key, value) VALUES ('membership_version', '1')"
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            fts_created = self._reconcile_legacy_columns_and_schema(conn)
+            if version < 1:
+                conn.execute("PRAGMA user_version = 1")
+
+            if version < 2:
+                photo_cols = {row["name"] for row in conn.execute("PRAGMA table_info(photos)")}
+                if photo_cols and "captured_iso" not in photo_cols:
+                    conn.execute("ALTER TABLE photos ADD COLUMN captured_iso TEXT")
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_faces_person_sample
+                        ON faces(person_cluster_id, det_score DESC, id ASC, photo_id)
+                        WHERE person_cluster_id IS NOT NULL
+                    """
+                )
+                conn.execute("PRAGMA user_version = 2")
+            else:
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_faces_person_sample
+                        ON faces(person_cluster_id, det_score DESC, id ASC, photo_id)
+                        WHERE person_cluster_id IS NOT NULL
+                    """
+                )
+
+            if version < 3 or fts_created:
+                conn.execute("DELETE FROM photos_fts")
+                conn.execute(FTS_BACKFILL_SQL)
+                self._refresh_stack_covers_conn(conn)
+                conn.execute("PRAGMA user_version = 3")
+
+            if version < 4:
+                conn.execute("DROP TABLE IF EXISTS photo_hashes")
+                conn.execute("PRAGMA user_version = 4")
+
+    def _refresh_stack_covers_conn(
+        self,
+        conn: sqlite3.Connection,
+        stack_ids: Optional[Sequence[str]] = None,
+    ) -> None:
+        if stack_ids is not None:
+            unique_ids = list(dict.fromkeys(str(s) for s in stack_ids if s))
+            if not unique_ids:
+                return
+            for start in range(0, len(unique_ids), 500):
+                chunk = unique_ids[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"UPDATE stack_members SET is_cover = 0, stack_size = 0 WHERE stack_id IN ({ph})",
+                    chunk,
+                )
+                conn.execute(
+                    f"""
+                    WITH ranked AS (
+                        SELECT m.photo_id,
+                               COUNT(*) OVER w AS sz,
+                               ROW_NUMBER() OVER w AS rn
+                        FROM stack_members m
+                        JOIN photos p ON p.id = m.photo_id AND m.digest = p.sha256
+                        LEFT JOIN stack_preferences s ON s.stack_id = m.stack_id
+                        WHERE p.ingest_status = 'indexed' AND m.stack_id IN ({ph})
+                        WINDOW w AS (
+                            PARTITION BY m.stack_id
+                            ORDER BY (m.photo_id IS s.cover) DESC, m.score DESC, m.photo_id ASC
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+                        )
+                    )
+                    UPDATE stack_members
+                    SET is_cover = CASE WHEN ranked.rn = 1 THEN 1 ELSE 0 END,
+                        stack_size = ranked.sz
+                    FROM ranked
+                    WHERE stack_members.photo_id = ranked.photo_id
+                    """,
+                    chunk,
+                )
+                conn.execute(f"DELETE FROM stack_dirty WHERE stack_id IN ({ph})", chunk)
+            return
+
+        conn.execute("UPDATE stack_members SET is_cover = 0, stack_size = 0")
+        conn.execute(
+            """
+            WITH ranked AS (
+                SELECT m.photo_id,
+                       COUNT(*) OVER w AS sz,
+                       ROW_NUMBER() OVER w AS rn
+                FROM stack_members m
+                JOIN photos p ON p.id = m.photo_id AND m.digest = p.sha256
+                LEFT JOIN stack_preferences s ON s.stack_id = m.stack_id
+                WHERE p.ingest_status = 'indexed'
+                WINDOW w AS (
+                    PARTITION BY m.stack_id
+                    ORDER BY (m.photo_id IS s.cover) DESC, m.score DESC, m.photo_id ASC
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+                )
             )
+            UPDATE stack_members
+            SET is_cover = CASE WHEN ranked.rn = 1 THEN 1 ELSE 0 END,
+                stack_size = ranked.sz
+            FROM ranked
+            WHERE stack_members.photo_id = ranked.photo_id
+            """
+        )
+        conn.execute("DELETE FROM stack_dirty")
+
+    def refresh_stack_covers(
+        self,
+        conn: Optional[sqlite3.Connection] = None,
+        stack_ids: Optional[Sequence[str]] = None,
+    ) -> None:
+        """Recompute materialized is_cover and stack_size columns on stack_members."""
+        if conn is not None:
+            self._refresh_stack_covers_conn(conn, stack_ids=stack_ids)
+            return
+        with self.write_tx() as tx:
+            self._refresh_stack_covers_conn(tx, stack_ids=stack_ids)
+
+    def _ensure_stack_covers_fresh(self, conn: sqlite3.Connection) -> None:
+        dirty_rows = conn.execute("SELECT stack_id FROM stack_dirty").fetchall()
+        if not dirty_rows:
+            return
+        if conn.in_transaction:
+            self._refresh_stack_covers_conn(
+                conn, stack_ids=[str(r["stack_id"]) for r in dirty_rows]
+            )
+            return
+        with self.write_tx() as tx:
+            still_dirty = [
+                str(r["stack_id"])
+                for r in tx.execute("SELECT stack_id FROM stack_dirty").fetchall()
+            ]
+            if still_dirty:
+                self._refresh_stack_covers_conn(tx, stack_ids=still_dirty)
 
     @contextmanager
     def clustering_section(self) -> Iterator[None]:
@@ -445,6 +775,20 @@ class Database:
     def is_clustering_active(self) -> bool:
         with self._clustering_lock:
             return self._clustering_depth > 0
+
+    @contextmanager
+    def grouping_section(self) -> Iterator[None]:
+        with self._grouping_lock:
+            self._grouping_depth += 1
+        try:
+            yield
+        finally:
+            with self._grouping_lock:
+                self._grouping_depth = max(0, self._grouping_depth - 1)
+
+    def is_grouping_active(self) -> bool:
+        with self._grouping_lock:
+            return self._grouping_depth > 0
 
     def get_membership_version(self, conn: Optional[sqlite3.Connection] = None) -> int:
         c = conn or self.get_conn()
@@ -627,7 +971,7 @@ class Database:
     def find_reusable_photo_by_sha256(self, sha256: str) -> Optional[Dict[str, Any]]:
         row = self.get_conn().execute(
             """
-            SELECT id, width, height, taken_at, effective_at, camera_make, camera_model,
+            SELECT id, width, height, taken_at, captured_iso, effective_at, camera_make, camera_model,
                    lens_model, exif_json, gps_lat, gps_lon, thumbnail_path,
                    clip_embedding, clip_processed
             FROM photos
@@ -674,7 +1018,6 @@ class Database:
 
             if to_update:
                 update_ids = [(id_map[r["file_path"]],) for r in to_update]
-                conn.executemany("DELETE FROM photo_hashes WHERE photo_id = ?", update_ids)
                 conn.executemany("DELETE FROM faces WHERE photo_id = ?", update_ids)
                 conn.executemany(
                     "DELETE FROM photo_categories WHERE photo_id = ?", update_ids
@@ -690,6 +1033,7 @@ class Database:
                         width = :width,
                         height = :height,
                         taken_at = :taken_at,
+                        captured_iso = :captured_iso,
                         effective_at = :effective_at,
                         camera_make = :camera_make,
                         camera_model = :camera_model,
@@ -711,7 +1055,7 @@ class Database:
                     WHERE id = :id
                     """,
                     [
-                        {**r, "id": id_map[r["file_path"]], "updated_at": now}
+                        {**r, "captured_iso": r.get("captured_iso"), "id": id_map[r["file_path"]], "updated_at": now}
                         for r in to_update
                     ],
                 )
@@ -721,21 +1065,21 @@ class Database:
                     """
                     INSERT INTO photos (
                         folder_id, file_path, file_name, file_size, mtime_ns, sha256,
-                        width, height, taken_at, effective_at,
+                        width, height, taken_at, captured_iso, effective_at,
                         camera_make, camera_model, lens_model, exif_json,
                         gps_lat, gps_lon, thumbnail_path, clip_embedding,
                         faces_processed, clip_processed, ingest_status, error_message,
                         created_at, updated_at
                     ) VALUES (
                         :folder_id, :file_path, :file_name, :file_size, :mtime_ns, :sha256,
-                        :width, :height, :taken_at, :effective_at,
+                        :width, :height, :taken_at, :captured_iso, :effective_at,
                         :camera_make, :camera_model, :lens_model, :exif_json,
                         :gps_lat, :gps_lon, :thumbnail_path, :clip_embedding,
                         :faces_processed, :clip_processed, :ingest_status, :error_message,
                         :created_at, :updated_at
                     )
                     """,
-                    [{**r, "created_at": now, "updated_at": now} for r in to_insert],
+                    [{**r, "captured_iso": r.get("captured_iso"), "created_at": now, "updated_at": now} for r in to_insert],
                 )
                 insert_paths = [r["file_path"] for r in to_insert]
                 ins_placeholders = ",".join("?" for _ in insert_paths)
@@ -1093,12 +1437,66 @@ class Database:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_clip_embedding_signature(self) -> Tuple[int, str]:
+        """Stream indexed CLIP embeddings into a SHA-256 digest without buffering the full matrix."""
+        hasher = hashlib.sha256()
+        count = 0
+        cursor = self.get_conn().execute(
+            """
+            SELECT id, sha256, clip_embedding
+            FROM photos
+            WHERE ingest_status = 'indexed' AND clip_embedding IS NOT NULL
+            ORDER BY id ASC
+            """
+        )
+        while batch := cursor.fetchmany(512):
+            for row in batch:
+                blob = bytes(row["clip_embedding"])
+                sha = str(row["sha256"] or "").encode("utf-8")
+                hasher.update(
+                    f"{int(row['id'])}:{len(sha)}:{len(blob)}:".encode("ascii")
+                )
+                hasher.update(sha)
+                hasher.update(blob)
+                count += 1
+        return count, hasher.hexdigest()
+
+    def get_scene_snapshot(self) -> Optional[Dict[str, Any]]:
+        """Return the saved scene clustering snapshot if persisted tables still match its counts."""
+        conn = self.get_conn()
+        row = conn.execute(
+            "SELECT signature, themes_count, categorized FROM scene_snapshot LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        stored_themes = int(row["themes_count"])
+        stored_categorized = int(row["categorized"])
+        actual_themes = int(conn.execute("SELECT COUNT(*) FROM scene_clusters").fetchone()[0])
+        actual_categorized = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM photos WHERE ingest_status = 'indexed' AND scene_category IS NOT NULL"
+            ).fetchone()[0]
+        )
+        if actual_themes != stored_themes or actual_categorized != stored_categorized:
+            return None
+        if stored_categorized > 0:
+            has_cat = conn.execute("SELECT 1 FROM photo_categories LIMIT 1").fetchone()
+            if has_cat is None:
+                return None
+        return {
+            "signature": str(row["signature"]),
+            "themes_count": stored_themes,
+            "categorized": stored_categorized,
+        }
+
     def replace_scene_assignments(
         self,
         theme_clusters: List[Dict[str, Any]],
         theme_photo_assignments: List[Tuple[int, List[int]]],
         photo_primary_category: List[Tuple[Optional[str], Optional[float], int]],
         photo_category_rows: List[Tuple[int, str, float]],
+        *,
+        snapshot: Optional[Tuple[str, int, int]] = None,
     ) -> None:
         with self.write_tx() as conn:
             conn.execute(
@@ -1106,6 +1504,7 @@ class Database:
             )
             conn.execute("DELETE FROM scene_clusters")
             conn.execute("DELETE FROM photo_categories")
+            conn.execute("DELETE FROM scene_snapshot")
 
             for idx, cluster in enumerate(theme_clusters):
                 cur = conn.execute(
@@ -1139,6 +1538,13 @@ class Database:
                 conn.executemany(
                     "INSERT INTO photo_categories (photo_id, category_name, score) VALUES (?, ?, ?)",
                     photo_category_rows,
+                )
+
+            if snapshot is not None:
+                sig, themes_count, categorized = snapshot
+                conn.execute(
+                    "INSERT INTO scene_snapshot (signature, themes_count, categorized) VALUES (?, ?, ?)",
+                    (str(sig), int(themes_count), int(categorized)),
                 )
 
     def list_categories(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -1201,8 +1607,16 @@ class Database:
             person_id=person_id, trip_id=trip_id, category=category, scene_cluster_id=scene_cluster_id,
             folder_id=folder_id, date_from=date_from, date_to=date_to, library=library,
         )
-        if search:
-            like = f"%{search.strip()}%"
+        if search and search.strip():
+            clean_search = search.strip()
+            if "%" not in clean_search and "_" not in clean_search:
+                fts_expr = fts_match_expr(("file_name", "scene_category"), clean_search)
+                if fts_expr is not None:
+                    where_clauses.append(
+                        "p.id IN (SELECT rowid FROM photos_fts WHERE photos_fts MATCH ?)"
+                    )
+                    params.append(fts_expr)
+            like = f"%{clean_search}%"
             where_clauses.append(
                 "(p.file_name LIKE ? OR COALESCE(p.scene_category, '') LIKE ?)"
             )
@@ -1231,6 +1645,101 @@ class Database:
                 return [], 0, 0
             total = conn.execute(f"SELECT COUNT(*) FROM photos p WHERE {where_sql}", params).fetchone()[0]
             return [dict(r) for r in rows], total, 0
+
+        # Fast indexed path using materialized stack_members.(is_cover, stack_size)
+        # when browsing default unfiltered grouped or stacks_only views.
+        if not stack_id and not _has_photo_filters(
+            folder_id=folder_id,
+            person_id=person_id,
+            trip_id=trip_id,
+            category=category,
+            scene_cluster_id=scene_cluster_id,
+            search=search,
+            date_from=date_from,
+            date_to=date_to,
+            library=library,
+        ):
+            self._ensure_stack_covers_fresh(conn)
+            if stacks_only:
+                rows = conn.execute(
+                    f"""
+                    SELECT {columns},
+                           m.stack_id,
+                           m.stack_size,
+                           0 AS expanded,
+                           m.kind AS stack_kind,
+                           m.reason AS stack_reason
+                    FROM stack_members m
+                    JOIN photos p ON p.id = m.photo_id AND m.digest = p.sha256
+                    LEFT JOIN stack_preferences s ON s.stack_id = m.stack_id
+                    WHERE p.ingest_status = 'indexed'
+                      AND m.is_cover = 1
+                      AND m.stack_size > 1
+                      AND COALESCE(s.expanded, 0) = 0
+                    ORDER BY {order_sql}
+                    LIMIT ? OFFSET ?
+                    """,
+                    (limit, offset),
+                ).fetchall()
+                if not rows and offset == 0 and limit > 0:
+                    return [], 0, 0
+                stack_count = int(
+                    conn.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM stack_members m
+                        LEFT JOIN stack_preferences s ON s.stack_id = m.stack_id
+                        WHERE m.is_cover = 1
+                          AND m.stack_size > 1
+                          AND COALESCE(s.expanded, 0) = 0
+                        """
+                    ).fetchone()[0]
+                )
+                return [dict(r) for r in rows], stack_count, stack_count
+
+            rows = conn.execute(
+                f"""
+                SELECT {columns},
+                       CASE WHEN m.digest = p.sha256 THEN m.stack_id ELSE NULL END AS stack_id,
+                       CASE WHEN m.digest = p.sha256 THEN m.stack_size ELSE 1 END AS stack_size,
+                       CASE WHEN m.digest = p.sha256 THEN COALESCE(s.expanded, 0) ELSE 0 END AS expanded,
+                       CASE WHEN m.digest = p.sha256 THEN m.kind ELSE NULL END AS stack_kind,
+                       CASE WHEN m.digest = p.sha256 THEN m.reason ELSE NULL END AS stack_reason
+                FROM photos p
+                LEFT JOIN stack_members m ON m.photo_id = p.id
+                LEFT JOIN stack_preferences s ON s.stack_id = m.stack_id
+                WHERE p.ingest_status = 'indexed'
+                  AND (
+                      m.photo_id IS NULL
+                      OR m.digest != p.sha256
+                      OR m.is_cover = 1
+                      OR COALESCE(s.expanded, 0) = 1
+                  )
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            ).fetchall()
+            if not rows and offset == 0 and limit > 0:
+                return [], 0, 0
+            total_indexed = int(
+                conn.execute("SELECT COUNT(*) FROM photos WHERE ingest_status = 'indexed'").fetchone()[0]
+            )
+            stack_count, hidden_count = conn.execute(
+                """
+                SELECT COUNT(*), COALESCE(SUM(m.stack_size - 1), 0)
+                FROM stack_members m
+                LEFT JOIN stack_preferences s ON s.stack_id = m.stack_id
+                WHERE m.is_cover = 1
+                  AND m.stack_size > 1
+                  AND COALESCE(s.expanded, 0) = 0
+                """
+            ).fetchone()
+            return (
+                [dict(r) for r in rows],
+                max(0, total_indexed - int(hidden_count)),
+                int(stack_count),
+            )
 
         # Rank only matching stacked members; unstacked photos bypass window sorting.
         # A saved cover outside the current filter must never hide a hit.
@@ -1347,7 +1856,7 @@ class Database:
 
     def get_photo_media_paths(self, photo_id: int) -> Optional[Dict[str, Any]]:
         row = self.get_conn().execute(
-            """SELECT p.id, p.file_path, p.thumbnail_path, f.path AS folder_path
+            """SELECT p.id, p.sha256, p.file_path, p.thumbnail_path, f.path AS folder_path
                FROM photos p JOIN folders f ON f.id = p.folder_id
                WHERE p.id = ? AND p.ingest_status = 'indexed'""", (photo_id,)
         ).fetchone()

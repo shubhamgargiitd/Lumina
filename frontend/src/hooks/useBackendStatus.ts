@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { resolveBackendUrl } from "../api/client";
+import { establishBackendSession, resolveBackendConnection } from "../api/client";
 import type { HealthResponse } from "../api/types";
 import {
   createBackendStatusPoller,
@@ -57,7 +57,11 @@ async function fetchHealthWithSignal(
     }
     throw new Error(message);
   }
-  return (await res.json()) as HealthResponse;
+  const health = (await res.json()) as HealthResponse;
+  if (health && typeof health === "object" && health.status === "ok" && health.db_ready) {
+    await establishBackendSession(baseUrl, signal);
+  }
+  return health;
 }
 
 export function useBackendStatus(): BackendStatus {
@@ -75,7 +79,7 @@ export function useBackendStatus(): BackendStatus {
   useEffect(() => {
     let active = true;
     const poller = createBackendStatusPoller({
-      resolveUrl: () => resolveBackendUrl(),
+      resolveUrl: async () => (await resolveBackendConnection()).url,
       checkHealth: fetchHealthWithSignal,
       onUpdate: (next) => {
         if (active) setSnapshot(next);

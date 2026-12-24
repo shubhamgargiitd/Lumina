@@ -5,15 +5,15 @@ from __future__ import annotations
 from dataclasses import asdict
 from datetime import datetime
 from hashlib import sha256
+import inspect
 import json
 import logging
-import math
 import os
 from pathlib import Path
+import stat as stat_mod
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2 as cv
-import numpy as np
 from PIL import Image
 
 from backend.db import utc_now_iso
@@ -21,26 +21,38 @@ from backend.db import utc_now_iso
 log = logging.getLogger(__name__)
 
 
-def _parse_iso_timestamp(value: Optional[str]) -> Optional[float]:
+class EvidenceCacheMissError(RuntimeError):
+    """Raised when cached_evidence_only=True and stack pair evidence is missing."""
+
+
+def _parse_captured_iso(value: Optional[str]) -> Optional[datetime]:
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value).timestamp()
+        return datetime.fromisoformat(value)
     except ValueError:
         return None
 
 
-def _score(row, data):
-    # Compare equal-size previews. Prefer detail and exposure, then resolution.
-    resolution = math.log2(max(1, (row["width"] or 0) * (row["height"] or 0)))
+def _stat_regular_file(path: Path) -> Optional[os.stat_result]:
     try:
-        with Image.open(data / "thumbnails" / row["thumbnail_path"]) as image:
-            pixels = np.asarray(image.convert("L").resize((192, 192)))
-        detail = math.log1p(cv.Laplacian(pixels, cv.CV_64F).var())
-        clipped = np.mean((pixels < 6) | (pixels > 249))
-        return float(detail - 3 * clipped + 0.35 * resolution)
-    except (OSError, TypeError):
-        return 0.0
+        st = path.stat()
+    except OSError:
+        return None
+    return st if stat_mod.S_ISREG(st.st_mode) else None
+
+
+def _stat_matches_row(st: Optional[os.stat_result], row: Any) -> bool:
+    if st is None:
+        return False
+    file_size = row["file_size"]
+    mtime_ns = row["mtime_ns"]
+    return (
+        file_size is not None
+        and mtime_ns is not None
+        and int(st.st_size) == int(file_size)
+        and int(st.st_mtime_ns) == int(mtime_ns)
+    )
 
 
 def photo_key(file_path: str, file_sha256: str) -> str:
@@ -49,9 +61,16 @@ def photo_key(file_path: str, file_sha256: str) -> str:
 
 def _rows(conn):
     return conn.execute(
-        """SELECT id,file_path,sha256,width,height,thumbnail_path
+        """SELECT id,file_path,sha256,width,height,thumbnail_path,file_size,mtime_ns,captured_iso
         FROM photos WHERE ingest_status='indexed' ORDER BY id"""
     ).fetchall()
+
+
+def _core_row_tuples(rows: Sequence[Any]) -> List[Tuple[Any, ...]]:
+    return [
+        (r["id"], r["file_path"], r["sha256"], r["width"], r["height"], r["thumbnail_path"])
+        for r in rows
+    ]
 
 
 def _load_active_stack_overrides(conn) -> Tuple[List[Any], str]:
@@ -163,7 +182,21 @@ def _analyse_incremental(
             else:
                 missing_unique.append(p)
         if missing_unique:
-            extracted = features.extract(missing_unique, Path(), weights, device, progress)
+            extract_kwargs: Dict[str, Any] = {}
+            try:
+                extract_params = inspect.signature(features.extract).parameters
+            except (TypeError, ValueError):
+                extract_params = {}
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in extract_params.values()
+            )
+            if has_var_kw or "deterministic" in extract_params:
+                extract_kwargs["deterministic"] = False
+            if has_var_kw or "batch_size" in extract_params:
+                extract_kwargs["batch_size"] = 16 if device == "cuda" else 8
+            extracted = features.extract(
+                missing_unique, Path(), weights, device, progress, **extract_kwargs
+            )
             metrics["feature_model_calls"] += len(missing_unique)
             for sha, feat in extracted.items():
                 vectors[sha] = feat
@@ -236,7 +269,9 @@ def rebuild(
     progress,
     *,
     force_recluster_from_cache: bool = False,
+    cached_evidence_only: bool = False,
     metrics_out: Optional[Dict[str, int]] = None,
+    cache_store: Optional[Any] = None,
 ):
     from backend.services.cache_store import PersistentCacheStore
     from lumina_grouping.catalog import Photo, _timestamp, digest
@@ -251,13 +286,16 @@ def rebuild(
         "feature_model_calls": 0,
         "geometry_cache_hits": 0,
         "geometry_verify_calls": 0,
+        "timestamp_disk_opens": 0,
+        "digest_checks": 0,
     }
     weights = Path(os.environ.get("GALLERY_GROUPING_WEIGHTS", data / "grouping" / "weights"))
     full = all((weights / model.filename).is_file() for model in (DINO, SIGLIP))
     conn = db.get_conn()
     rows = _rows(conn)
+    core_rows = _core_row_tuples(rows)
     version = f"2:{DEFAULT_POLICY}:{full}:{DINO.sha256}:{SIGLIP.sha256}"
-    lib_sig = sha256((version + repr([tuple(r) for r in rows])).encode()).hexdigest()
+    lib_sig = sha256((version + repr(core_rows)).encode()).hexdigest()
     actions, overrides_sig = _load_active_stack_overrides(conn)
     full_sig = sha256(f"{lib_sig}|{overrides_sig}".encode()).hexdigest()
 
@@ -276,37 +314,49 @@ def rebuild(
         ).fetchall()
     }
     photos, lookup = [], {}
+    stat_by_key: Dict[str, Optional[os.stat_result]] = {}
     for row in rows:
         path = Path(row["file_path"])
         pid = int(row["id"])
-        is_offline = (not path.is_file()) and (pid in offline_photo_meta)
-        if not path.is_file() and not is_offline:
+        st = _stat_regular_file(path)
+        is_offline = (st is None) and (pid in offline_photo_meta)
+        if st is None and not is_offline:
             continue
         key = photo_key(row["file_path"], row["sha256"])
         lookup[key] = row
+        stat_by_key[key] = st
 
     cached_ev_rows = conn.execute(
         "SELECT left_key, right_key, evidence_json FROM stack_pair_evidence WHERE library_signature = ?",
         (lib_sig,),
     ).fetchall()
 
+    backfill_captured: List[Tuple[str, int, str]] = []
     evidence = None
     if cached_ev_rows:
         evidence = _deserialize_evidence(cached_ev_rows)
         metrics["evidence_cache_hit"] = 1
+    elif cached_evidence_only and full:
+        raise EvidenceCacheMissError(
+            "Cached stack pair evidence is missing; background recluster required."
+        )
     else:
         progress(f"Reading capture times for {len(rows)} photos")
-        for row in rows:
+        for key, row in lookup.items():
             path = Path(row["file_path"])
             pid = int(row["id"])
-            is_offline = (not path.is_file()) and (pid in offline_photo_meta)
-            if not path.is_file() and not is_offline:
-                continue
-            key = photo_key(row["file_path"], row["sha256"])
-            stamp, error = None, None
+            st = stat_by_key.get(key)
+            is_offline = (st is None) and (pid in offline_photo_meta)
+            stamp: Optional[datetime] = None
+            error: Optional[str] = None
             analysis_path = path
+            cached_cap = row["captured_iso"]
             if is_offline:
-                stamp = _parse_iso_timestamp(offline_photo_meta.get(pid))
+                stamp = (
+                    _parse_captured_iso(cached_cap)
+                    if cached_cap is not None
+                    else _parse_captured_iso(offline_photo_meta.get(pid))
+                )
                 thumb_rel = row["thumbnail_path"]
                 thumb_candidate = (Path(data) / "thumbnails" / thumb_rel) if thumb_rel else None
                 if thumb_candidate is not None and thumb_candidate.is_file():
@@ -316,11 +366,19 @@ def rebuild(
                 else:
                     error = "offline"
             elif full:
-                try:
-                    with Image.open(path) as image:
-                        stamp = _timestamp(image)
-                except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
-                    error = "undecodable"
+                if cached_cap is not None and _stat_matches_row(st, row):
+                    stamp = _parse_captured_iso(cached_cap)
+                else:
+                    metrics["timestamp_disk_opens"] += 1
+                    try:
+                        with Image.open(path) as image:
+                            stamp = _timestamp(image)
+                        if cached_cap is None and _stat_matches_row(st, row):
+                            backfill_captured.append(
+                                (stamp.isoformat() if stamp is not None else "", pid, row["sha256"])
+                            )
+                    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+                        error = "undecodable"
             else:
                 error = "exact only"
             photos.append(Photo(key, str(analysis_path), row["sha256"], stamp, error=error))
@@ -335,24 +393,26 @@ def rebuild(
 
         feature_version = f"v1:{DINO.sha256[:12]}:{SIGLIP.sha256[:12]}:{full}"
         geom_version = "geom_v1"
-        cache = PersistentCacheStore(Path(data))
+        owns_cache = cache_store is None
+        cache = cache_store if cache_store is not None else PersistentCacheStore(Path(data))
         threads = cv.getNumThreads()
         try:
             cv.setNumThreads(1)
 
             def analyse(target):
-                return _analyse_incremental(
-                    photos,
-                    weights,
-                    target,
-                    DEFAULT_POLICY,
-                    forced_pre,
-                    progress,
-                    cache,
-                    feature_version,
-                    geom_version,
-                    metrics,
-                )
+                with cache.batch(flush_every=64):
+                    return _analyse_incremental(
+                        photos,
+                        weights,
+                        target,
+                        DEFAULT_POLICY,
+                        forced_pre,
+                        progress,
+                        cache,
+                        feature_version,
+                        geom_version,
+                        metrics,
+                    )
 
             try:
                 evidence = analyse(device)
@@ -366,10 +426,23 @@ def rebuild(
                 evidence = analyse("cpu")
         finally:
             cv.setNumThreads(threads)
-            cache.close()
+            if owns_cache:
+                cache.close()
+            else:
+                cache.flush()
 
     blocked, forced = constraints(actions, set(lookup))
     groups = cluster(set(lookup), evidence, blocked, forced, DEFAULT_POLICY)
+
+    from backend.services.cover_scoring import SCORER_VERSION, recompute_stack_cover_scores
+
+    existing_quality_scores: Dict[Tuple[int, str], float] = {
+        (int(r["photo_id"]), str(r["digest"])): float(r["total_score"])
+        for r in conn.execute(
+            "SELECT photo_id, digest, total_score FROM photo_quality_scores WHERE scorer_version = ?",
+            (SCORER_VERSION,),
+        ).fetchall()
+    }
 
     members: List[Tuple[int, str, str, str, float, str]] = []
     review_rows: List[Tuple[int, int, str, str, str, float, str]] = []
@@ -403,19 +476,31 @@ def rebuild(
         for key in group.member_ids:
             row = lookup[key]
             row_path = Path(row["file_path"])
-            if not cached_ev_rows and row_path.is_file() and digest(row_path) != row["sha256"]:
-                raise ValueError("Photo changed while grouping. Rescan the folder.")
+            if not cached_ev_rows:
+                st_now = _stat_regular_file(row_path)
+                if st_now is not None and not _stat_matches_row(st_now, row):
+                    metrics["digest_checks"] += 1
+                    if digest(row_path) != row["sha256"]:
+                        raise ValueError("Photo changed while grouping. Rescan the folder.")
+            pid = int(row["id"])
+            seed_score = existing_quality_scores.get((pid, str(row["sha256"])), 0.0)
             members.append(
-                (int(row["id"]), row["sha256"], group.group_id, group.group_type, _score(row, data), reason_txt)
+                (pid, row["sha256"], group.group_id, group.group_type, seed_score, reason_txt)
             )
-            key_to_pid[key] = int(row["id"])
+            key_to_pid[key] = pid
         auto_group_meta[group.group_id] = (sorted(group.member_ids), key_to_pid)
 
     progress(f"Saving {len({m[2] for m in members})} photo stacks")
     now = utc_now_iso()
     with db.write_tx() as tx:
-        if _rows(tx) != rows:
+        if _core_row_tuples(_rows(tx)) != core_rows:
             raise ValueError("Library changed during grouping. Rescan the folder.")
+
+        if backfill_captured:
+            tx.executemany(
+                "UPDATE photos SET captured_iso = ? WHERE id = ? AND sha256 = ? AND captured_iso IS NULL",
+                backfill_captured,
+            )
 
         # Preserve pinned covers and ungrouped preferences across membership changes
         existing_prefs = [
@@ -474,6 +559,9 @@ def rebuild(
             "INSERT INTO stack_members(photo_id, digest, stack_id, kind, score, reason) VALUES (?,?,?,?,?,?)",
             members,
         )
+        refresh_covers = getattr(db, "refresh_stack_covers", None)
+        if callable(refresh_covers):
+            refresh_covers(tx)
 
         # Preserve prior 'dismissed'/'rejected' statuses on review suggestions while updating current pending ones
         prior_review_status = {
@@ -521,7 +609,6 @@ def rebuild(
         tx.execute("DELETE FROM stack_snapshot")
         if len(lookup) == len(rows):
             tx.execute("INSERT INTO stack_snapshot VALUES (?)", (full_sig,))
-    from backend.services.cover_scoring import recompute_stack_cover_scores
     if members:
         recompute_stack_cover_scores(db, data, photo_ids=[m[0] for m in members])
     if metrics_out is not None:

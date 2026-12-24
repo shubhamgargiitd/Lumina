@@ -39,6 +39,7 @@ import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SplashScreen } from "./components/SplashScreen";
 import { TripsView } from "./components/TripsView";
+import { isAbortError, resolveStageRefreshTargets, type RefreshSlices } from "./hooks/progressUtils";
 import { useBackendStatus } from "./hooks/useBackendStatus";
 import { useProgressSSE } from "./hooks/useProgressSSE";
 
@@ -137,64 +138,104 @@ export function App() {
     return () => window.clearTimeout(t);
   }, [searchInput]);
 
-  const refreshAll = useCallback(async (refreshGrid = true) => {
-    if (!baseUrl || !isReady) return;
-    setClustersLoading(true);
-    try {
-      const [s, fl, ppl, tr, cat] = await Promise.all([
-        fetchStats(baseUrl),
-        fetchFolders(baseUrl),
-        fetchPeople(baseUrl),
-        fetchTrips(baseUrl),
-        fetchCategories(baseUrl),
-      ]);
-      setStats(s);
-      setFolders(fl);
-      setPeopleData(ppl);
-      setTrips(tr);
-      setCategories(cat);
-      setFilter((prev) => {
-        if (prev.person_id == null) return prev;
-        const matched = ppl.items.find((p) => p.id === prev.person_id);
-        if (!matched) {
-          const { person_id: _pid, label: _lbl, ...rest } = prev;
-          return rest;
-        }
-        if (matched.name !== prev.label) {
-          return { ...prev, label: matched.name };
-        }
-        return prev;
-      });
-      const validPersonIds = new Set(ppl.items.map((p) => p.id));
-      setRefinements((prev) => {
-        if (prev.person_id == null || validPersonIds.has(prev.person_id)) return prev;
-        const { person_id: _pid, ...rest } = prev;
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const lastStageRef = useRef<string | undefined>(undefined);
+
+  const applyPeopleUpdate = useCallback((ppl: PeopleListResponse) => {
+    setPeopleData(ppl);
+    setFilter((prev) => {
+      if (prev.person_id == null) return prev;
+      const matched = ppl.items.find((p) => p.id === prev.person_id);
+      if (!matched) {
+        const { person_id: _pid, label: _lbl, ...rest } = prev;
         return rest;
-      });
-      setSimilarFilters((prev) => {
-        if (prev.person_id == null || validPersonIds.has(prev.person_id)) return prev;
-        const { person_id: _pid, ...rest } = prev;
-        return rest;
-      });
-      if (refreshGrid) setRefreshKey((k) => k + 1);
-    } catch (err) {
-      setToastError(err instanceof Error ? err.message : "Failed to refresh gallery");
-    } finally {
-      setClustersLoading(false);
-    }
-  }, [baseUrl, isReady]);
+      }
+      if (matched.name !== prev.label) {
+        return { ...prev, label: matched.name };
+      }
+      return prev;
+    });
+    const validPersonIds = new Set(ppl.items.map((p) => p.id));
+    setRefinements((prev) => {
+      if (prev.person_id == null || validPersonIds.has(prev.person_id)) return prev;
+      const { person_id: _pid, ...rest } = prev;
+      return rest;
+    });
+    setSimilarFilters((prev) => {
+      if (prev.person_id == null || validPersonIds.has(prev.person_id)) return prev;
+      const { person_id: _pid, ...rest } = prev;
+      return rest;
+    });
+  }, []);
+
+  const refreshSlices = useCallback(
+    async (slices: RefreshSlices) => {
+      if (!baseUrl || !isReady) return;
+      refreshAbortRef.current?.abort();
+      const controller = new AbortController();
+      refreshAbortRef.current = controller;
+      const { signal } = controller;
+      const needsClusters = Boolean(slices.people || slices.trips || slices.categories);
+      if (needsClusters) setClustersLoading(true);
+      try {
+        const [s, fl, ppl, tr, cat] = await Promise.all([
+          slices.stats ? fetchStats(baseUrl, signal) : Promise.resolve(null),
+          slices.folders ? fetchFolders(baseUrl, signal) : Promise.resolve(null),
+          slices.people ? fetchPeople(baseUrl, signal) : Promise.resolve(null),
+          slices.trips ? fetchTrips(baseUrl, signal) : Promise.resolve(null),
+          slices.categories ? fetchCategories(baseUrl, signal) : Promise.resolve(null),
+        ]);
+        if (signal.aborted) return;
+        if (s !== null) setStats(s);
+        if (fl !== null) setFolders(fl);
+        if (ppl !== null) applyPeopleUpdate(ppl);
+        if (tr !== null) setTrips(tr);
+        if (cat !== null) setCategories(cat);
+        if (slices.grid) setRefreshKey((k) => k + 1);
+      } catch (err) {
+        if (signal.aborted || isAbortError(err)) return;
+        setToastError(err instanceof Error ? err.message : "Failed to refresh gallery");
+      } finally {
+        if (needsClusters && refreshAbortRef.current === controller) {
+          setClustersLoading(false);
+        }
+      }
+    },
+    [baseUrl, isReady, applyPeopleUpdate]
+  );
+
+  const refreshAll = useCallback(
+    (refreshGrid = true) =>
+      refreshSlices({
+        stats: true,
+        folders: true,
+        people: true,
+        trips: true,
+        categories: true,
+        grid: refreshGrid,
+      }),
+    [refreshSlices]
+  );
 
   useEffect(() => {
     if (isReady) {
       // PhotoGrid and useLibrary already request their own initial pages.
       void refreshAll(false);
     }
+    return () => {
+      refreshAbortRef.current?.abort();
+    };
   }, [isReady, refreshAll]);
 
   const progress = useProgressSSE(baseUrl, isReady, refreshAll);
   useEffect(() => {
-    if (["grouping", "faces", "error"].includes(progress?.stage ?? "")) void refreshAll();
-  }, [progress?.stage, refreshAll]);
+    const stage = progress?.stage;
+    const targets = resolveStageRefreshTargets(stage, lastStageRef.current);
+    lastStageRef.current = stage;
+    if (targets) {
+      void refreshSlices(targets);
+    }
+  }, [progress?.stage, refreshSlices]);
   const canGroup = canGroupPhotos(galleryFilter, query);
 
   // Clear toast automatically

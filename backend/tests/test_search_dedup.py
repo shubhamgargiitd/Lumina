@@ -10,7 +10,6 @@ from PIL import Image
 
 from backend.config import AppConfig
 from backend.db import Database, utc_now_iso, vector_to_blob
-from backend.pipelines.dedup import find_duplicate_groups
 from backend.pipelines.search import search_photos
 from backend.routes.search import router as search_router
 
@@ -199,44 +198,79 @@ def test_semantic_search_ranking_and_filters(tmp_path: Path, monkeypatch) -> Non
     assert body["items"][0]["id"] == seeded["pid_b"]
 
 
-def test_near_duplicate_grouping_without_deleting_files(tmp_path: Path) -> None:
+def test_duplicates_endpoint_uses_stacks_and_suggestions(tmp_path: Path) -> None:
     seeded = _seed_db(tmp_path)
     db: Database = seeded["db"]  # type: ignore[assignment]
     data_dir: Path = seeded["data_dir"]  # type: ignore[assignment]
+    pid_a = int(seeded["pid_a"])  # type: ignore[arg-type]
+    pid_b = int(seeded["pid_b"])  # type: ignore[arg-type]
+    pid_c = int(seeded["pid_c"])  # type: ignore[arg-type]
 
-    result = find_duplicate_groups(db, data_dir, clip_threshold=0.96, max_hamming=10)
-    assert result["total_groups"] == 1
-    assert result["total_duplicate_photos"] == 2
-    group_ids = {p["id"] for p in result["groups"][0]["photos"]}
-    assert group_ids == {seeded["pid_a"], seeded["pid_b"]}
+    conn = db.get_conn()
+    sha_a = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (pid_a,)).fetchone()["sha256"]
+    sha_b = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (pid_b,)).fetchone()["sha256"]
+    sha_c = conn.execute("SELECT sha256 FROM photos WHERE id = ?", (pid_c,)).fetchone()["sha256"]
+    now = utc_now_iso()
 
-    # Verify lazy photo_hashes table was populated
-    cnt = db.get_conn().execute("SELECT COUNT(*) AS c FROM photo_hashes").fetchone()["c"]
-    assert cnt == 3
+    with db.write_tx() as tx:
+        tx.executemany(
+            "INSERT INTO stack_members (photo_id, digest, stack_id, kind, score, reason) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (pid_a, sha_a, "dup_stack", "near_duplicate", 5.0, "Edited copy (DINO 0.98)"),
+                (pid_b, sha_b, "dup_stack", "near_duplicate", 3.0, "Edited copy (DINO 0.98)"),
+                (pid_c, sha_c, "similar_stack", "similar_stack", 1.0, "Burst shot"),
+            ],
+        )
+        tx.execute(
+            """
+            INSERT INTO stack_review_suggestions (
+                left_photo_id, right_photo_id, left_key, right_key,
+                group_type, confidence, reason, status, created_at
+            ) VALUES (?, ?, 'k_a', 'k_c', 'near_duplicate', 0.88, 'Possible duplicate', 'pending', ?)
+            """,
+            (pid_a, pid_c, now),
+        )
+        tx.execute(
+            """
+            INSERT INTO stack_review_suggestions (
+                left_photo_id, right_photo_id, left_key, right_key,
+                group_type, confidence, reason, status, created_at
+            ) VALUES (?, ?, 'k_b', 'k_c', 'similar_stack', 0.72, 'Burst candidate', 'pending', ?)
+            """,
+            (pid_b, pid_c, now),
+        )
 
     # Verify no files were deleted
     for fpath in seeded["files"]:  # type: ignore[attr-defined]
         assert Path(fpath).exists()
 
     # photo_categories table match test
-    with db.write_tx() as conn:
-        conn.execute(
+    with db.write_tx() as tx:
+        tx.execute(
             "INSERT INTO photo_categories (photo_id, category_name, score) VALUES (?, 'dessert', 0.91)",
-            (seeded["pid_c"],),
+            (pid_c,),
         )
     cat_res = search_photos(db, category="dessert")
     assert cat_res["total"] == 1
-    assert cat_res["items"][0]["id"] == seeded["pid_c"]
-    assert cat_res["items"][0]["thumbnail_url"] == f"/api/media/thumb/{seeded['pid_c']}"
+    assert cat_res["items"][0]["id"] == pid_c
+    assert cat_res["items"][0]["thumbnail_url"] == f"/api/media/thumb/{pid_c}"
 
     # FastAPI route test
     client = _make_test_client(db, data_dir)
     resp = client.get("/api/duplicates", params={"clip_threshold": 0.96, "max_hamming": 10})
     assert resp.status_code == 200
-    assert resp.json()["total_groups"] == 1
+    body = resp.json()
+    assert body["total_groups"] == 1
+    assert body["total_duplicate_photos"] == 2
+    group = body["groups"][0]
+    assert group["stack_id"] == "dup_stack"
+    assert group["kind"] == "near_duplicate"
+    assert {p["id"] for p in group["photos"]} == {pid_a, pid_b}
+    assert len(body["suggestions"]) == 1
+    assert body["suggestions"][0]["group_type"] == "near_duplicate"
 
-    # Zero-norm CLIP vectors must be ignored safely in vectorized dedup without crashing
-    with db.write_tx() as conn:
-        conn.execute("UPDATE photos SET clip_embedding = ? WHERE id = ?", (np.zeros(512, dtype=np.float32).tobytes(), seeded["pid_a"]))
-    after_zero = find_duplicate_groups(db, data_dir, clip_threshold=0.96, max_hamming=10)
-    assert after_zero["total_groups"] == 0
+    # Digest mismatch excludes stale member from /api/duplicates
+    with db.write_tx() as tx:
+        tx.execute("UPDATE photos SET sha256 = 'stale_sha' WHERE id = ?", (pid_b,))
+    after_stale = client.get("/api/duplicates").json()
+    assert after_stale["total_groups"] == 0

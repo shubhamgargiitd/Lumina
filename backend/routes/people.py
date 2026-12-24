@@ -6,7 +6,12 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Body, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from backend.models import PersonClusterOut
+from backend.models import (
+    PeopleListResponse,
+    PersonClusterOut,
+    UndoAssignmentInfoOut,
+    UndoMergeInfoOut,
+)
 from backend.services.face_recovery import (
     assign_unassigned_faces,
     delete_face_rejection,
@@ -26,6 +31,7 @@ from backend.services.people_ops import (
     batch_merge_people,
     delete_pair_rejection,
     dismiss_person_suggestion,
+    get_people_overview,
     list_pair_rejections,
     list_person_faces,
     merge_people,
@@ -407,6 +413,35 @@ def _raise_people_http(exc: PeopleError) -> None:
             detail={"message": exc.detail, "code": exc.code, **exc.details},
         ) from exc
     raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.get("", response_model=PeopleListResponse)
+def list_people(request: Request) -> PeopleListResponse:
+    overview = get_people_overview(request.app.state.db)
+    items = [
+        PersonClusterOut(
+            id=r["id"],
+            name=r["name"],
+            is_user_named=bool(r["is_user_named"]),
+            avatar_url=f"/api/media/avatar/{r['id']}" if r.get("avatar_path") else None,
+            face_count=r["face_count"],
+            photo_count=r["photo_count"],
+            sample_face_urls=r.get("sample_face_urls", []),
+        )
+        for r in overview["items"]
+    ]
+    latest = overview.get("latest_merge")
+    latest_assign = overview.get("latest_assignment")
+    return PeopleListResponse(
+        items=items,
+        unassigned_faces=overview["unassigned_faces"],
+        membership_version=overview["membership_version"],
+        can_undo_merge=overview["can_undo_merge"],
+        latest_merge=UndoMergeInfoOut(**latest) if latest else None,
+        can_undo_assignment=overview.get("can_undo_assignment", False),
+        latest_assignment=UndoAssignmentInfoOut(**latest_assign) if latest_assign else None,
+        unresolved_decisions=overview["unresolved_decisions"],
+    )
 
 
 @router.get("/review-pairs", response_model=ReviewPairsResponse)

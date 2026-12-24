@@ -147,3 +147,38 @@ export function deriveProgressDisplay(
     dismissKey,
   };
 }
+
+export interface RefreshSlices {
+  stats?: boolean;
+  folders?: boolean;
+  people?: boolean;
+  trips?: boolean;
+  categories?: boolean;
+  grid?: boolean;
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  return (err as { name?: unknown }).name === "AbortError";
+}
+
+export function resolveStageRefreshTargets(
+  stage: string | undefined,
+  prevStage?: string | undefined
+): RefreshSlices | null {
+  if (!stage || stage === prevStage) return null;
+  switch (stage) {
+    case "grouping":
+      return { stats: true, folders: true, grid: true };
+    case "faces":
+      return { stats: true, grid: true };
+    case "locations":
+      return { stats: true, people: true };
+    case "scenes":
+      return { stats: true, trips: true };
+    case "error":
+      return { stats: true, folders: true };
+    default:
+      return null;
+  }
+}

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from itertools import combinations
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from backend.db import Database, utc_now_iso
-from backend.stacks import photo_key, rebuild
+from backend.stacks import EvidenceCacheMissError, photo_key, rebuild
 
 
 class StackOpsError(Exception):
@@ -17,6 +18,58 @@ class StackOpsError(Exception):
         self.detail = detail
         self.status_code = status_code
         self.code = code
+
+
+def _ensure_not_grouping(db: Database) -> None:
+    is_active = getattr(db, "is_grouping_active", None)
+    if callable(is_active) and is_active():
+        raise StackOpsError(
+            "Photo grouping is currently running. Try again once it finishes.",
+            status_code=409,
+            code="grouping_active",
+        )
+
+
+def _rebuild_or_queue(
+    db: Database,
+    data_dir: Path,
+    prefer_gpu: bool,
+    *,
+    cached_evidence_only: bool,
+    worker: Optional[Any],
+    cache_store: Optional[Any],
+) -> Optional[str]:
+    is_active = getattr(db, "is_grouping_active", None)
+    if callable(is_active) and is_active():
+        if worker is not None and callable(getattr(worker, "enqueue_scan", None)):
+            return str(worker.enqueue_scan(recluster_only=True))
+        raise StackOpsError(
+            "Photo grouping is currently running. Try again once it finishes.",
+            status_code=409,
+            code="grouping_active",
+        )
+    grouping_section = getattr(db, "grouping_section", None)
+    grouping_ctx = grouping_section() if callable(grouping_section) else nullcontext()
+    try:
+        with grouping_ctx:
+            rebuild(
+                db,
+                data_dir,
+                prefer_gpu,
+                lambda _msg: None,
+                force_recluster_from_cache=True,
+                cached_evidence_only=cached_evidence_only,
+                cache_store=cache_store,
+            )
+        return None
+    except EvidenceCacheMissError as exc:
+        if worker is not None and callable(getattr(worker, "enqueue_scan", None)):
+            return str(worker.enqueue_scan(recluster_only=True))
+        raise StackOpsError(
+            str(exc),
+            status_code=409,
+            code="evidence_cache_miss",
+        ) from exc
 
 
 def _next_sequence(conn: Any) -> int:
@@ -81,10 +134,15 @@ def remove_stack_outlier(
     photo_id: int,
     *,
     prefer_gpu: bool = False,
+    cached_evidence_only: bool = False,
+    worker: Optional[Any] = None,
+    cache_store: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Remove one outlier photo from a stack via a stable-key override and rebuild stacks."""
+    _ensure_not_grouping(db)
     now = utc_now_iso()
     with db.write_tx() as conn:
+        _ensure_not_grouping(db)
         rows = conn.execute(
             """
             SELECT m.photo_id, p.file_path, p.sha256
@@ -130,11 +188,21 @@ def remove_stack_outlier(
                 (stack_id,),
             )
 
-    rebuild(db, data_dir, prefer_gpu, lambda _msg: None, force_recluster_from_cache=True)
+    job_id = _rebuild_or_queue(
+        db,
+        data_dir,
+        prefer_gpu,
+        cached_evidence_only=cached_evidence_only,
+        worker=worker,
+        cache_store=cache_store,
+    )
+    queued = job_id is not None
     return {
-        "status": "outlier_removed",
+        "status": "queued" if queued else "outlier_removed",
         "removed_photo_id": int(photo_id),
         "can_undo_correction": _can_undo_correction(db.get_conn()),
+        "queued": queued,
+        "job_id": job_id,
     }
 
 
@@ -144,10 +212,15 @@ def split_wrong_stack(
     stack_id: str,
     *,
     prefer_gpu: bool = False,
+    cached_evidence_only: bool = False,
+    worker: Optional[Any] = None,
+    cache_store: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Split all photos in a wrong stack so they no longer group together."""
+    _ensure_not_grouping(db)
     now = utc_now_iso()
     with db.write_tx() as conn:
+        _ensure_not_grouping(db)
         rows = conn.execute(
             """
             SELECT m.photo_id, p.file_path, p.sha256
@@ -180,11 +253,21 @@ def split_wrong_stack(
                 ),
             )
 
-    rebuild(db, data_dir, prefer_gpu, lambda _msg: None, force_recluster_from_cache=True)
+    job_id = _rebuild_or_queue(
+        db,
+        data_dir,
+        prefer_gpu,
+        cached_evidence_only=cached_evidence_only,
+        worker=worker,
+        cache_store=cache_store,
+    )
+    queued = job_id is not None
     return {
-        "status": "stack_split",
+        "status": "queued" if queued else "stack_split",
         "split_stack_id": stack_id,
         "can_undo_correction": _can_undo_correction(db.get_conn()),
+        "queued": queued,
+        "job_id": job_id,
     }
 
 
@@ -196,6 +279,9 @@ def merge_photos_into_stack(
     group_type: str = "similar_stack",
     cover_photo_id: Optional[int] = None,
     prefer_gpu: bool = False,
+    cached_evidence_only: bool = False,
+    worker: Optional[Any] = None,
+    cache_store: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Manually combine missed matches (or existing stacks containing them) into one stack."""
     if group_type not in ("near_duplicate", "similar_stack"):
@@ -206,8 +292,10 @@ def merge_photos_into_stack(
     if cover_photo_id is not None and int(cover_photo_id) not in clean_pids:
         raise StackOpsError("Cover photo must belong to the selected photos.")
 
+    _ensure_not_grouping(db)
     now = utc_now_iso()
     with db.write_tx() as conn:
+        _ensure_not_grouping(db)
         ph = ",".join("?" for _ in clean_pids)
         rows = conn.execute(
             f"""
@@ -271,7 +359,23 @@ def merge_photos_into_stack(
             ),
         )
 
-    rebuild(db, data_dir, prefer_gpu, lambda _msg: None, force_recluster_from_cache=True)
+    job_id = _rebuild_or_queue(
+        db,
+        data_dir,
+        prefer_gpu,
+        cached_evidence_only=cached_evidence_only,
+        worker=worker,
+        cache_store=cache_store,
+    )
+    if job_id is not None:
+        return {
+            "status": "queued",
+            "stack_id": None,
+            "member_count": len(pids),
+            "can_undo_correction": _can_undo_correction(db.get_conn()),
+            "queued": True,
+            "job_id": job_id,
+        }
 
     conn = db.get_conn()
     new_row = conn.execute(
@@ -293,12 +397,17 @@ def merge_photos_into_stack(
                 """,
                 (new_stack_id, int(cover_photo_id), cover_key, json.dumps(sorted(keys))),
             )
+            refresh_covers = getattr(db, "refresh_stack_covers", None)
+            if callable(refresh_covers):
+                refresh_covers(tx, stack_ids=[new_stack_id])
 
     return {
         "status": "merged",
         "stack_id": new_stack_id,
         "member_count": len(pids),
         "can_undo_correction": _can_undo_correction(db.get_conn()),
+        "queued": False,
+        "job_id": None,
     }
 
 
@@ -307,10 +416,15 @@ def undo_last_stack_correction(
     data_dir: Path,
     *,
     prefer_gpu: bool = False,
+    cached_evidence_only: bool = False,
+    worker: Optional[Any] = None,
+    cache_store: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Undo the latest stack correction sequence persistently."""
+    _ensure_not_grouping(db)
     now = utc_now_iso()
     with db.write_tx() as conn:
+        _ensure_not_grouping(db)
         row = conn.execute(
             "SELECT MAX(sequence) AS max_seq FROM stack_overrides WHERE undone_at IS NULL"
         ).fetchone()
@@ -322,11 +436,21 @@ def undo_last_stack_correction(
             (now, seq),
         )
 
-    rebuild(db, data_dir, prefer_gpu, lambda _msg: None, force_recluster_from_cache=True)
+    job_id = _rebuild_or_queue(
+        db,
+        data_dir,
+        prefer_gpu,
+        cached_evidence_only=cached_evidence_only,
+        worker=worker,
+        cache_store=cache_store,
+    )
+    queued = job_id is not None
     return {
-        "status": "undone",
+        "status": "queued" if queued else "undone",
         "undone_sequence": seq,
         "can_undo_correction": _can_undo_correction(db.get_conn()),
+        "queued": queued,
+        "job_id": job_id,
     }
 
 
@@ -373,9 +497,14 @@ def resolve_stack_review_suggestion(
     action: str,
     *,
     prefer_gpu: bool = False,
+    cached_evidence_only: bool = False,
+    worker: Optional[Any] = None,
+    cache_store: Optional[Any] = None,
 ) -> Dict[str, Any]:
     if action not in ("accept", "dismiss", "reject"):
         raise StackOpsError("Action must be 'accept', 'dismiss', or 'reject'.")
+    if action in ("accept", "reject"):
+        _ensure_not_grouping(db)
     conn = db.get_conn()
     row = conn.execute(
         "SELECT * FROM stack_review_suggestions WHERE id = ?",
@@ -392,17 +521,25 @@ def resolve_stack_review_suggestion(
             [int(row["left_photo_id"]), int(row["right_photo_id"])],
             group_type=gtype,
             prefer_gpu=prefer_gpu,
+            cached_evidence_only=cached_evidence_only,
+            worker=worker,
+            cache_store=cache_store,
         )
         with db.write_tx() as tx:
             tx.execute(
                 "UPDATE stack_review_suggestions SET status = 'accepted' WHERE id = ?",
                 (int(suggestion_id),),
             )
-        return {"status": "accepted", "suggestion_id": int(suggestion_id), **res}
+        return {
+            **res,
+            "suggestion_id": int(suggestion_id),
+            "status": "queued" if res.get("queued") else "accepted",
+        }
 
     now = utc_now_iso()
     with db.write_tx() as tx:
         if action == "reject":
+            _ensure_not_grouping(db)
             seq = _next_sequence(tx)
             tx.execute(
                 """
@@ -428,10 +565,21 @@ def resolve_stack_review_suggestion(
                 "UPDATE stack_review_suggestions SET status = 'dismissed' WHERE id = ?",
                 (int(suggestion_id),),
             )
+    job_id: Optional[str] = None
     if action == "reject":
-        rebuild(db, data_dir, prefer_gpu, lambda _msg: None, force_recluster_from_cache=True)
+        job_id = _rebuild_or_queue(
+            db,
+            data_dir,
+            prefer_gpu,
+            cached_evidence_only=cached_evidence_only,
+            worker=worker,
+            cache_store=cache_store,
+        )
+    queued = job_id is not None
     return {
-        "status": action + "ed" if action == "reject" else "dismissed",
+        "status": "queued" if queued else ("rejected" if action == "reject" else "dismissed"),
         "suggestion_id": int(suggestion_id),
         "can_undo_correction": _can_undo_correction(db.get_conn()),
+        "queued": queued,
+        "job_id": job_id,
     }

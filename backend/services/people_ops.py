@@ -571,23 +571,37 @@ def get_people_overview(db: Database) -> Dict[str, Any]:
 
     rep_rows = conn.execute(
         """
-        SELECT f.person_cluster_id, f.id AS face_id, f.photo_id
-        FROM faces f
-        WHERE f.person_cluster_id IS NOT NULL
-        ORDER BY f.det_score DESC, f.id ASC
+        WITH per_photo AS (
+            SELECT f.person_cluster_id,
+                   f.id AS face_id,
+                   f.photo_id,
+                   f.det_score,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY f.person_cluster_id, f.photo_id
+                       ORDER BY f.det_score DESC, f.id ASC
+                   ) AS photo_rn
+            FROM faces f
+            WHERE f.person_cluster_id IS NOT NULL
+        ),
+        ranked AS (
+            SELECT person_cluster_id,
+                   face_id,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY person_cluster_id
+                       ORDER BY det_score DESC, face_id ASC
+                   ) AS person_rn
+            FROM per_photo
+            WHERE photo_rn = 1
+        )
+        SELECT person_cluster_id, face_id
+        FROM ranked
+        WHERE person_rn <= 4
+        ORDER BY person_cluster_id ASC, person_rn ASC
         """
     ).fetchall()
     samples_by_person: Dict[int, List[str]] = defaultdict(list)
-    seen_photo_by_person: Dict[int, Set[int]] = defaultdict(set)
     for r in rep_rows:
-        pid = int(r["person_cluster_id"])
-        if len(samples_by_person[pid]) >= 4:
-            continue
-        photo_id = int(r["photo_id"])
-        if photo_id in seen_photo_by_person[pid]:
-            continue
-        seen_photo_by_person[pid].add(photo_id)
-        samples_by_person[pid].append(f"/api/media/face/{r['face_id']}")
+        samples_by_person[int(r["person_cluster_id"])].append(f"/api/media/face/{r['face_id']}")
 
     items = []
     for r in rows:

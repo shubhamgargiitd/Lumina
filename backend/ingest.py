@@ -6,7 +6,8 @@ import logging
 import math
 import os
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from backend.config import IngestionConfig
 from backend.db import Database
+from lumina_grouping.catalog import _timestamp as _extract_grouping_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +31,7 @@ except ImportError:
 
 EXIF_IFD_TAG = 0x8769
 GPS_IFD_TAG = 0x8825
+RACY_MTIME_WINDOW_NS = 2_000_000_000
 
 
 @dataclass
@@ -122,6 +125,7 @@ def _clean_str(val: Any) -> Optional[str]:
 def extract_exif_metadata(img: Image.Image) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "taken_at": None,
+        "captured_iso": "",
         "camera_make": None,
         "camera_model": None,
         "lens_model": None,
@@ -135,6 +139,12 @@ def extract_exif_metadata(img: Image.Image) -> Dict[str, Any]:
             return result
     except Exception:
         return result
+
+    try:
+        captured_dt = _extract_grouping_timestamp(img)
+        result["captured_iso"] = captured_dt.isoformat() if captured_dt is not None else ""
+    except Exception:
+        result["captured_iso"] = ""
 
     result["camera_make"] = _clean_str(exif.get(271))
     result["camera_model"] = _clean_str(exif.get(272))
@@ -220,13 +230,20 @@ def generate_webp_thumbnail(
     os.replace(tmp_path, dest_path)
 
 
-def collect_supported_files(folder_path: Path, extensions: List[str]) -> List[Path]:
+def collect_supported_files(
+    folder_path: Path,
+    extensions: List[str],
+    *,
+    stop_event: Optional[threading.Event] = None,
+) -> List[Path]:
     ext_set = {e.lower() for e in extensions}
     files: set[Path] = set()
     def on_walk_error(exc: OSError) -> None:
         raise exc
 
     for root, _, filenames in os.walk(folder_path, onerror=on_walk_error):
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("Gallery closing")
         for name in filenames:
             if Path(name).suffix.lower() in ext_set:
                 candidate = Path(root) / name
@@ -239,29 +256,54 @@ def collect_supported_files(folder_path: Path, extensions: List[str]) -> List[Pa
     return sorted(files)
 
 
+def _existing_entry_valid(existing: Dict[str, Any], thumbs_root: Path) -> bool:
+    if existing["ingest_status"] == "error":
+        return True
+    thumb_rel = existing.get("thumbnail_path")
+    return bool(thumb_rel and (thumbs_root / thumb_rel).exists())
+
+
 def _process_image_for_ingest(
     path: Path,
     folder_id: int,
     thumbs_root: Path,
     cfg: IngestionConfig,
     existing_index: Dict[str, Dict[str, Any]],
+    *,
+    verify_hashes: bool = False,
+    racy_cutoff_ns: Optional[int] = None,
 ) -> tuple[str, Dict[str, Any] | None, str]:
-    """Hash, decode EXIF, and generate WebP thumbnail on a worker thread."""
+    """Stat fast-path, hash, decode EXIF, and generate WebP thumbnail on a worker thread."""
     resolved_str = str(path.resolve())
     try:
         stat = path.stat()
+    except OSError as exc:
+        logger.warning("Failed to stat %s: %s", path, exc)
+        return ("read_error", None, path.name)
+
+    existing = existing_index.get(resolved_str)
+    if (
+        not verify_hashes
+        and existing is not None
+        and existing.get("file_size") == int(stat.st_size)
+        and existing.get("mtime_ns") == int(stat.st_mtime_ns)
+        and (racy_cutoff_ns is None or int(stat.st_mtime_ns) < racy_cutoff_ns)
+        and _existing_entry_valid(existing, thumbs_root)
+    ):
+        return ("skipped", None, path.name)
+
+    try:
         sha256 = compute_sha256(path, chunk_size=cfg.hash_chunk_bytes)
     except OSError as exc:
         logger.warning("Failed to read/hash %s: %s", path, exc)
         return ("read_error", None, path.name)
 
-    existing = existing_index.get(resolved_str)
-    if existing is not None and existing["sha256"] == sha256:
-        thumb_rel = existing.get("thumbnail_path")
-        if existing["ingest_status"] == "error":
-            return ("skipped", None, path.name)
-        if thumb_rel and (thumbs_root / thumb_rel).exists():
-            return ("skipped", None, path.name)
+    if (
+        existing is not None
+        and existing["sha256"] == sha256
+        and _existing_entry_valid(existing, thumbs_root)
+    ):
+        return ("skipped", None, path.name)
 
     mtime_iso = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
     try:
@@ -302,6 +344,7 @@ def _process_image_for_ingest(
                 "width": int(width),
                 "height": int(height),
                 "taken_at": exif_meta["taken_at"],
+                "captured_iso": exif_meta["captured_iso"],
                 "effective_at": effective_at,
                 "camera_make": exif_meta["camera_make"],
                 "camera_model": exif_meta["camera_model"],
@@ -332,6 +375,7 @@ def _process_image_for_ingest(
                 "width": None,
                 "height": None,
                 "taken_at": None,
+                "captured_iso": None,
                 "effective_at": mtime_iso,
                 "camera_make": None,
                 "camera_model": None,
@@ -356,7 +400,13 @@ def ingest_folder(
     data_dir: Path,
     cfg: IngestionConfig,
     progress_cb: Optional[Callable[[int, int, str, IngestSummary], None]] = None,
+    *,
+    stop_event: Optional[threading.Event] = None,
+    verify_hashes: bool = False,
 ) -> IngestSummary:
+    if stop_event is not None and stop_event.is_set():
+        raise InterruptedError("Gallery closing")
+
     folder_id = int(folder["id"])
     folder_path = Path(folder["path"])
     thumbs_root = data_dir / "thumbnails"
@@ -369,7 +419,11 @@ def ingest_folder(
 
     db.set_folder_status(folder_id, "scanning")
     try:
-        files = collect_supported_files(folder_path, cfg.supported_extensions)
+        files = collect_supported_files(
+            folder_path, cfg.supported_extensions, stop_event=stop_event
+        )
+    except InterruptedError:
+        raise
     except OSError:
         db.set_folder_status(folder_id, "error")
         raise
@@ -390,72 +444,114 @@ def ingest_folder(
         in_batch_sha256.clear()
 
     max_workers = min(8, max(4, (os.cpu_count() or 4)))
+    max_in_flight = max_workers * 2
+    racy_cutoff_ns = time.time_ns() - RACY_MTIME_WINDOW_NS
+    file_iter = iter(files)
+    idx = 0
+    interrupted = False
+
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [
-            executor.submit(
-                _process_image_for_ingest,
-                path,
-                folder_id,
-                thumbs_root,
-                cfg,
-                existing_index,
-            )
-            for path in files
-        ]
-        for idx, future in enumerate(as_completed(futures), start=1):
-            status, payload, file_name = future.result()
-            if status == "read_error":
-                summary.errors += 1
-                msg = f"Skipped unreadable file {file_name}"
-            elif status == "skipped":
-                summary.skipped_photos += 1
-                msg = f"Skipped unchanged {file_name}"
-            elif status == "image_error":
-                assert payload is not None
-                pending_batch.append(payload)
-                summary.errors += 1
-                msg = f"Ignored unsupported {file_name}"
-            else:
-                assert payload is not None
-                sha = payload["sha256"]
-                reusable = in_batch_sha256.get(sha)
-                if reusable is None:
-                    reusable = db.find_reusable_photo_by_sha256(sha)
-                if (
-                    reusable is not None
-                    and reusable.get("thumbnail_path")
-                    and (thumbs_root / reusable["thumbnail_path"]).exists()
-                ):
-                    payload.update(
-                        {
-                            "width": reusable["width"],
-                            "height": reusable["height"],
-                            "taken_at": reusable["taken_at"],
-                            "effective_at": reusable["taken_at"] or payload["effective_at"],
-                            "camera_make": reusable["camera_make"],
-                            "camera_model": reusable["camera_model"],
-                            "lens_model": reusable["lens_model"],
-                            "exif_json": reusable["exif_json"],
-                            "gps_lat": reusable["gps_lat"],
-                            "gps_lon": reusable["gps_lon"],
-                            "thumbnail_path": reusable["thumbnail_path"],
-                            "clip_embedding": reusable["clip_embedding"],
-                            "clip_processed": reusable["clip_processed"],
-                        }
+        in_flight: set[Future[tuple[str, Dict[str, Any] | None, str]]] = set()
+
+        def _submit_more() -> None:
+            while len(in_flight) < max_in_flight:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                next_path = next(file_iter, None)
+                if next_path is None:
+                    break
+                in_flight.add(
+                    executor.submit(
+                        _process_image_for_ingest,
+                        next_path,
+                        folder_id,
+                        thumbs_root,
+                        cfg,
+                        existing_index,
+                        verify_hashes=verify_hashes,
+                        racy_cutoff_ns=racy_cutoff_ns,
                     )
-                else:
-                    in_batch_sha256[sha] = payload
-                pending_batch.append(payload)
-                summary.new_photos += 1
-                msg = f"Indexed {file_name}"
+                )
 
-            if len(pending_batch) >= batch_size:
-                _flush_batch()
+        _submit_more()
+        try:
+            while in_flight:
+                done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                for future in done:
+                    status, payload, file_name = future.result()
+                    idx += 1
+                    if status == "read_error":
+                        summary.errors += 1
+                        msg = f"Skipped unreadable file {file_name}"
+                    elif status == "skipped":
+                        summary.skipped_photos += 1
+                        msg = f"Skipped unchanged {file_name}"
+                    elif status == "image_error":
+                        assert payload is not None
+                        pending_batch.append(payload)
+                        summary.errors += 1
+                        msg = f"Ignored unsupported {file_name}"
+                    else:
+                        assert payload is not None
+                        sha = payload["sha256"]
+                        reusable = in_batch_sha256.get(sha)
+                        if reusable is None:
+                            reusable = db.find_reusable_photo_by_sha256(sha)
+                        if (
+                            reusable is not None
+                            and reusable.get("thumbnail_path")
+                            and (thumbs_root / reusable["thumbnail_path"]).exists()
+                        ):
+                            payload.update(
+                                {
+                                    "width": reusable["width"],
+                                    "height": reusable["height"],
+                                    "taken_at": reusable["taken_at"],
+                                    "captured_iso": (
+                                        reusable["captured_iso"]
+                                        if reusable.get("captured_iso") is not None
+                                        else payload["captured_iso"]
+                                    ),
+                                    "effective_at": reusable["taken_at"] or payload["effective_at"],
+                                    "camera_make": reusable["camera_make"],
+                                    "camera_model": reusable["camera_model"],
+                                    "lens_model": reusable["lens_model"],
+                                    "exif_json": reusable["exif_json"],
+                                    "gps_lat": reusable["gps_lat"],
+                                    "gps_lon": reusable["gps_lon"],
+                                    "thumbnail_path": reusable["thumbnail_path"],
+                                    "clip_embedding": reusable["clip_embedding"],
+                                    "clip_processed": reusable["clip_processed"],
+                                }
+                            )
+                        else:
+                            in_batch_sha256[sha] = payload
+                        pending_batch.append(payload)
+                        summary.new_photos += 1
+                        msg = f"Indexed {file_name}"
 
-            if progress_cb:
-                progress_cb(idx, summary.total_files, msg, summary)
+                    if len(pending_batch) >= batch_size:
+                        _flush_batch()
 
-    _flush_batch()
+                    if progress_cb:
+                        progress_cb(idx, summary.total_files, msg, summary)
+
+                if stop_event is not None and stop_event.is_set():
+                    interrupted = True
+                    for pending_fut in in_flight:
+                        pending_fut.cancel()
+                    break
+                _submit_more()
+        except InterruptedError:
+            interrupted = True
+            for pending_fut in in_flight:
+                pending_fut.cancel()
+            raise
+        finally:
+            _flush_batch()
+
+    if interrupted or (stop_event is not None and stop_event.is_set()):
+        raise InterruptedError("Gallery closing")
 
     summary.removed_photos = db.remove_missing_photos_in_folder(folder_id, seen_paths)
     db.set_folder_status(

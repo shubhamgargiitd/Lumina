@@ -426,6 +426,8 @@ export interface StackActionResponse {
   member_count?: number | null;
   undone_sequence?: number | null;
   suggestion_id?: number | null;
+  queued?: boolean;
+  job_id?: string | null;
 }
 
 export interface StackReviewSuggestion {
@@ -643,6 +645,9 @@ export interface DuplicatePhotoItem {
 
 export interface DuplicateGroup {
   group_id: number;
+  stack_id?: string | null;
+  kind?: "exact" | "near_duplicate" | string;
+  reason?: string | null;
   max_clip_similarity: number;
   min_hamming_distance: number;
   photos: DuplicatePhotoItem[];
@@ -652,6 +657,7 @@ export interface DuplicatesResponse {
   groups: DuplicateGroup[];
   total_groups: number;
   total_duplicate_photos: number;
+  suggestions?: StackReviewSuggestion[];
 }
 
 export interface CacheStatsResponse {

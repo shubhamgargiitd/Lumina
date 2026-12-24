@@ -53,17 +53,68 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
 }
 
-export async function resolveBackendUrl(): Promise<string> {
+export interface BackendConnection {
+  url: string;
+  token: string;
+}
+
+const SESSION_TOKEN_HEADER = "X-Lumina-Token";
+let activeBackendToken = "";
+
+export function setBackendToken(token: string): void {
+  activeBackendToken = token;
+}
+
+export function hasBackendToken(): boolean {
+  return Boolean(activeBackendToken);
+}
+
+export async function resolveBackendConnection(): Promise<BackendConnection> {
   if (isTauriRuntime()) {
     try {
+      const conn = await invoke<BackendConnection>("get_backend_connection");
+      if (conn && typeof conn.url === "string" && conn.url) {
+        const token = typeof conn.token === "string" ? conn.token : "";
+        setBackendToken(token);
+        return { url: conn.url.replace(/\/+$/, ""), token };
+      }
+    } catch {
+      // Fallback to legacy IPC command below if shell predates session auth
+    }
+    try {
       const url = await invoke<string>("get_backend_url");
-      if (url) return url.replace(/\/+$/, "");
+      if (url) {
+        setBackendToken("");
+        return { url: url.replace(/\/+$/, ""), token: "" };
+      }
     } catch {
       // Fallback below if command unavailable
     }
   }
   const envUrl = import.meta.env.VITE_API_URL as string | undefined;
-  return (envUrl || "http://127.0.0.1:8765").replace(/\/+$/, "");
+  const envToken = (import.meta.env.VITE_LUMINA_SESSION_TOKEN as string | undefined) ?? "";
+  setBackendToken(envToken);
+  return { url: (envUrl || "http://127.0.0.1:8765").replace(/\/+$/, ""), token: envToken };
+}
+
+export async function resolveBackendUrl(): Promise<string> {
+  return (await resolveBackendConnection()).url;
+}
+
+export async function establishBackendSession(
+  baseUrl: string,
+  signal?: AbortSignal
+): Promise<void> {
+  if (!activeBackendToken) return;
+  const res = await fetch(`${baseUrl}/api/auth/session`, {
+    method: "POST",
+    credentials: "include",
+    signal,
+    headers: { [SESSION_TOKEN_HEADER]: activeBackendToken },
+  });
+  if (!res.ok) {
+    throw new Error(`Session handshake failed (HTTP ${res.status})`);
+  }
 }
 
 export interface BackupStatus {
@@ -102,6 +153,7 @@ async function apiJson<T>(baseUrl: string, path: string, init?: RequestInit): Pr
     ...init,
     headers: {
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(activeBackendToken ? { [SESSION_TOKEN_HEADER]: activeBackendToken } : {}),
       ...(init?.headers ?? {}),
     },
   });
@@ -129,12 +181,12 @@ export async function fetchHealth(baseUrl: string): Promise<HealthResponse> {
   return apiJson<HealthResponse>(baseUrl, "/health");
 }
 
-export async function fetchStats(baseUrl: string): Promise<StatsResponse> {
-  return apiJson<StatsResponse>(baseUrl, "/api/stats");
+export async function fetchStats(baseUrl: string, signal?: AbortSignal): Promise<StatsResponse> {
+  return apiJson<StatsResponse>(baseUrl, "/api/stats", { signal });
 }
 
-export async function fetchFolders(baseUrl: string): Promise<FolderItem[]> {
-  const res = await apiJson<{ items: FolderItem[] }>(baseUrl, "/api/folders");
+export async function fetchFolders(baseUrl: string, signal?: AbortSignal): Promise<FolderItem[]> {
+  const res = await apiJson<{ items: FolderItem[] }>(baseUrl, "/api/folders", { signal });
   return res.items;
 }
 
@@ -149,8 +201,13 @@ export async function addFolder(
   });
 }
 
-export async function rescanFolder(baseUrl: string, folderId: number): Promise<{ job_id: string }> {
-  return apiJson(baseUrl, `/api/folders/${folderId}/rescan`, { method: "POST" });
+export async function rescanFolder(
+  baseUrl: string,
+  folderId: number,
+  verifyHashes = false
+): Promise<{ job_id: string }> {
+  const query = verifyHashes ? "?verify_hashes=true" : "";
+  return apiJson(baseUrl, `/api/folders/${folderId}/rescan${query}`, { method: "POST" });
 }
 
 export async function deleteFolder(baseUrl: string, folderId: number): Promise<void> {
@@ -173,11 +230,13 @@ export function editStack(
 
 export async function fetchStackCovers(
   baseUrl: string,
-  stackId: string
+  stackId: string,
+  signal?: AbortSignal
 ): Promise<StackCoversCompareResponse> {
   return apiJson<StackCoversCompareResponse>(
     baseUrl,
-    `/api/stacks/${encodeURIComponent(stackId)}/covers`
+    `/api/stacks/${encodeURIComponent(stackId)}/covers`,
+    { signal }
   );
 }
 
@@ -230,9 +289,10 @@ export async function undoLastStackCorrection(baseUrl: string): Promise<StackAct
 }
 
 export async function fetchStackReviewSuggestions(
-  baseUrl: string
+  baseUrl: string,
+  signal?: AbortSignal
 ): Promise<StackReviewListResponse> {
-  return apiJson<StackReviewListResponse>(baseUrl, "/api/stacks/suggestions");
+  return apiJson<StackReviewListResponse>(baseUrl, "/api/stacks/suggestions", { signal });
 }
 
 export async function resolveStackReviewSuggestion(
@@ -300,6 +360,7 @@ export async function fetchPhotos(
     stacksOnly?: boolean;
     stackId?: string;
     filter?: PhotoFilter;
+    signal?: AbortSignal;
   }
 ): Promise<PhotoListResponse> {
   const params = new URLSearchParams({
@@ -312,15 +373,24 @@ export async function fetchPhotos(
   if (opts.stackId) params.set("stack_id", opts.stackId);
   if (opts.search?.trim()) params.set("search", opts.search.trim());
   addFilters(params, opts.filter);
-  return apiJson<PhotoListResponse>(baseUrl, `/api/photos?${params.toString()}`);
+  return apiJson<PhotoListResponse>(baseUrl, `/api/photos?${params.toString()}`, {
+    signal: opts.signal,
+  });
 }
 
-export async function fetchPhotoDetail(baseUrl: string, photoId: number): Promise<PhotoDetail> {
-  return apiJson<PhotoDetail>(baseUrl, `/api/photos/${photoId}`);
+export async function fetchPhotoDetail(
+  baseUrl: string,
+  photoId: number,
+  signal?: AbortSignal
+): Promise<PhotoDetail> {
+  return apiJson<PhotoDetail>(baseUrl, `/api/photos/${photoId}`, { signal });
 }
 
-export async function fetchPeople(baseUrl: string): Promise<PeopleListResponse> {
-  return apiJson<PeopleListResponse>(baseUrl, "/api/people");
+export async function fetchPeople(
+  baseUrl: string,
+  signal?: AbortSignal
+): Promise<PeopleListResponse> {
+  return apiJson<PeopleListResponse>(baseUrl, "/api/people", { signal });
 }
 
 export async function renamePerson(
@@ -334,8 +404,8 @@ export async function renamePerson(
   });
 }
 
-export async function fetchTrips(baseUrl: string): Promise<TripCluster[]> {
-  const res = await apiJson<{ items: TripCluster[] }>(baseUrl, "/api/trips");
+export async function fetchTrips(baseUrl: string, signal?: AbortSignal): Promise<TripCluster[]> {
+  const res = await apiJson<{ items: TripCluster[] }>(baseUrl, "/api/trips", { signal });
   return res.items;
 }
 
@@ -350,8 +420,11 @@ export async function renameTrip(
   });
 }
 
-export async function fetchCategories(baseUrl: string): Promise<CategoriesResponse> {
-  return apiJson<CategoriesResponse>(baseUrl, "/api/categories");
+export async function fetchCategories(
+  baseUrl: string,
+  signal?: AbortSignal
+): Promise<CategoriesResponse> {
+  return apiJson<CategoriesResponse>(baseUrl, "/api/categories", { signal });
 }
 
 export async function mergePeople(
@@ -741,6 +814,7 @@ export async function searchPhotos(
     limit: number;
     sort?: "relevance" | "date_desc" | "date_asc";
     filter?: PhotoFilter;
+    signal?: AbortSignal;
   }
 ): Promise<SearchResponse> {
   const params = new URLSearchParams({
@@ -751,7 +825,9 @@ export async function searchPhotos(
   if (opts.q?.trim()) params.set("q", opts.q.trim());
   addFilters(params, opts.filter);
   if (opts.filter?.similar_to != null) params.set("similar_to", String(opts.filter.similar_to));
-  return apiJson<SearchResponse>(baseUrl, `/api/search?${params.toString()}`);
+  return apiJson<SearchResponse>(baseUrl, `/api/search?${params.toString()}`, {
+    signal: opts.signal,
+  });
 }
 
 export async function fetchDuplicates(

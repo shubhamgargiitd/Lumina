@@ -11,7 +11,7 @@ This checkout already has a backend virtual environment. The examples below use 
 For a separate installation, create a Python 3.12 environment and install
 [lumina_grouping/requirements.txt](lumina_grouping/requirements.txt).
 For fixture generation and tests use
-[grouping_benchmark/requirements.txt](grouping_benchmark/requirements.txt), which includes
+[grouping_benchmark/requirements.txt](../grouping_benchmark/requirements.txt), which includes
 the engine requirements. Choose a matching pair of PyTorch and torchvision wheels for
 the machine. The engine can run on CPU.
 
@@ -179,8 +179,8 @@ its ID. Keep the SQLite database private because it contains paths and capture t
 
 ## Accuracy benchmark
 
-See [the benchmark guide](grouping_benchmark/README.md) for data preparation, scoring,
-reproduction and labels for a separate collection. The [recorded results](grouping_benchmark/results/README.md)
+See [the benchmark guide](../grouping_benchmark/README.md) for data preparation, scoring,
+reproduction and labels for a separate collection. The [recorded results](../grouping_benchmark/results/README.md)
 include the number of suggestions requiring review. The first command runs the
 fast local tests. The second rechecks all prepared benchmark databases and source
 photos without loading the neural networks.

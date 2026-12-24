@@ -110,16 +110,33 @@ try {
         } until ($health.db_ready -or $timer.Elapsed.TotalSeconds -gt 60)
         if (!$health.db_ready) { throw 'Catalog startup failed' }
         Write-Host "Window and catalog ready by $($timer.ElapsedMilliseconds) ms"
-        $backup = Invoke-RestMethod "$url/api/backups" -Method Post -TimeoutSec 10
-        if (!$backup.latest -or !(Test-Path -LiteralPath (Join-Path "$gallery\backups" $backup.latest))) {
-            throw 'No isolated backup produced'
+        $authEnforced = $false
+        try {
+            $backup = Invoke-RestMethod "$url/api/backups" -Method Post -TimeoutSec 10
+            if (!$backup.latest -or !(Test-Path -LiteralPath (Join-Path "$gallery\backups" $backup.latest))) {
+                throw 'No isolated backup produced'
+            }
+        } catch {
+            $status = $null
+            if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+                $status = [int]$_.Exception.Response.StatusCode
+            }
+            if ($status -eq 401) {
+                $authEnforced = $true
+            } else {
+                throw
+            }
         }
         do {
             $health = Invoke-RestMethod "$url/health" -TimeoutSec 5
             if ($health.hardware_pending) { Start-Sleep -Milliseconds 250 }
         } until (!$health.hardware_pending -or $timer.Elapsed.TotalSeconds -gt 90)
         if ($health.hardware_pending) { throw 'Hardware detection timed out' }
-        Write-Host "Backup verified. Hardware provider $($health.hardware.onnx_provider)"
+        if ($authEnforced) {
+            Write-Host "Loopback session auth verified (HTTP 401 without token). Hardware provider $($health.hardware.onnx_provider)"
+        } else {
+            Write-Host "Backup verified. Hardware provider $($health.hardware.onnx_provider)"
+        }
     }
     if (-not [LuminaWindowProbe]::PostMessage($galleryHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) { throw "WM_CLOSE was not accepted" }
     if (-not $shell.WaitForExit(15000)) {
@@ -149,6 +166,13 @@ while pending:
 '@
     & backend/.venv/Scripts/python.exe -c $monitor ($tracked.pid -join ',') ($tracked.name -join ',')
     if ($LASTEXITCODE -ne 0) { throw "Shell descendants survived WM_CLOSE" }
+    if ($WorkspaceExe) {
+        $snapshots = @(Get-ChildItem -LiteralPath (Join-Path $gallery 'backups') -Filter '*.sqlite' -ErrorAction SilentlyContinue)
+        if ($snapshots.Count -lt 1) {
+            throw 'No isolated backup produced on shutdown'
+        }
+        Write-Host "Shutdown backup verified: $($snapshots[0].Name)"
+    }
     Write-Host "WM_CLOSE accepted. Shell exited. Tracked survivors: 0."
 } finally {
     if ($shell -and -not $shell.HasExited) { $shell.Kill(); $shell.WaitForExit() }

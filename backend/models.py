@@ -65,6 +65,7 @@ class FolderListResponse(BaseModel):
 class ScanJobRequest(BaseModel):
     folder_id: Optional[int] = None
     recluster_only: bool = False
+    verify_hashes: bool = False
 
 
 class JobAcceptedResponse(BaseModel):

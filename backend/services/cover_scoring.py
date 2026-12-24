@@ -375,6 +375,9 @@ def recompute_stack_cover_scores(
                 for pid, (row_dict, q) in scored_by_pid.items()
             ],
         )
+        refresh_covers = getattr(db, "refresh_stack_covers", None)
+        if by_stack and callable(refresh_covers):
+            refresh_covers(tx, stack_ids=list(by_stack))
     return len(scored_by_pid)
 
 

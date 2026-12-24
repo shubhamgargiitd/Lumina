@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import gc
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 import heapq
@@ -19,6 +21,58 @@ logger = logging.getLogger(__name__)
 
 _CLIP_CACHE_LOCK = threading.Lock()
 _DEFAULT_CLIP_CACHE: Dict[str, Any] = {}
+DEFAULT_CLIP_IDLE_TTL_SEC = 300.0
+
+
+def _release_clip_entry(entry: Dict[str, Any]) -> None:
+    model = entry.get("model")
+    device = entry.get("device")
+    del entry["model"]
+    if model is not None:
+        del model
+    gc.collect()
+    if device is not None and getattr(device, "type", None) == "cuda":
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+def unload_text_encoder(cache: Optional[Dict[str, Any]] = None) -> bool:
+    """Release cached OpenCLIP text encoder from memory immediately."""
+    target_cache = cache if cache is not None else _DEFAULT_CLIP_CACHE
+    with _CLIP_CACHE_LOCK:
+        entry = target_cache.pop("clip_text_encoder", None)
+    if entry is None:
+        return False
+    _release_clip_entry(entry)
+    return True
+
+
+def evict_idle_text_encoder(
+    cache: Optional[Dict[str, Any]] = None,
+    *,
+    ttl_sec: float = DEFAULT_CLIP_IDLE_TTL_SEC,
+) -> bool:
+    """Release cached OpenCLIP text encoder if unused for at least `ttl_sec` seconds."""
+    target_cache = cache if cache is not None else _DEFAULT_CLIP_CACHE
+    now = time.monotonic()
+    with _CLIP_CACHE_LOCK:
+        entry = target_cache.get("clip_text_encoder")
+        if entry is None:
+            return False
+        last_used = float(entry.get("last_used_at", 0.0))
+        if (now - last_used) < float(ttl_sec):
+            return False
+        entry = target_cache.pop("clip_text_encoder", None)
+    if entry is None:
+        return False
+    _release_clip_entry(entry)
+    logger.info("Unloaded idle CLIP text encoder after %.0fs", ttl_sec)
+    return True
 
 
 def _select_device(prefer_gpu: bool) -> torch.device:
@@ -43,6 +97,7 @@ def _get_or_load_text_encoder(
     with _CLIP_CACHE_LOCK:
         cached = target_cache.get("clip_text_encoder")
         if cached is not None and cached.get("key") == key:
+            cached["last_used_at"] = time.monotonic()
             return cached["model"], cached["tokenizer"], cached["device"]
 
         device = _select_device(prefer_gpu)
@@ -70,6 +125,7 @@ def _get_or_load_text_encoder(
             "model": model,
             "tokenizer": tokenizer,
             "device": device,
+            "last_used_at": time.monotonic(),
         }
         return model, tokenizer, device
 

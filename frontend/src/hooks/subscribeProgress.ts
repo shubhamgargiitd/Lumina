@@ -119,7 +119,7 @@ export function subscribeProgress(
   const connect = () => {
     if (closed) return;
     clearReconnectTimer();
-    const nextSource = new EventSource(endpoint);
+    const nextSource = new EventSource(endpoint, { withCredentials: true });
     source = nextSource;
 
     nextSource.onopen = () => {

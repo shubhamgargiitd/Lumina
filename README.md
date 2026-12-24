@@ -2,7 +2,7 @@
 
 Local, offline desktop photo gallery application built with **Tauri v2**, **React + TypeScript + Tailwind CSS**, and a **Python FastAPI + SQLite (WAL)** AI indexing backend.
 
-For the existing Windows workspace, open **Lumina-V3.0.exe**. See [the desktop guide](DESKTOP.md) for People suggestions, visibility settings, album and favorite workflows, comparison, visual search, viewer shortcuts, backups and standalone packaging.
+For the existing Windows workspace, open **Lumina-V3.0.exe**. See [the desktop guide](docs/DESKTOP.md) for People suggestions, visibility settings, album and favorite workflows, comparison, visual search, viewer shortcuts, backups and standalone packaging.
 
 ## Starting from a GitHub clone
 
@@ -11,7 +11,7 @@ This repository contains the application source, tests, dependency lockfiles and
 1. Follow the [Windows prerequisites](#restore-on-windows-x64). From the original workspace, copy only the following model directories to the same paths in your checkout. Preserve the OpenCLIP cache layout and ensure the weight files are readable.
    - `data/models/insightface/models/buffalo_s/` for face detection and recognition
    - `data/models/open_clip/` for visual search and categories
-   - `data/grouping/weights/` for DINOv2 and SigLIP. The [grouping guide](GROUPING.md) also explains how to download these two checkpoints.
+   - `data/grouping/weights/` for DINOv2 and SigLIP. The [grouping guide](docs/GROUPING.md) also explains how to download these two checkpoints.
 2. Run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/restore.ps1` from the repository root to restore dependencies and run the checks.
 3. Run `npm run build:desktop -- -OutputName Lumina-V3.0.exe` to build a launcher for the current checkout. Keep it in this folder. Open it and choose **Add Folder** to index your own photos locally.
 
@@ -24,7 +24,7 @@ This repository contains the application source, tests, dependency lockfiles and
 
 ## Development Quickstart
 
-For the standalone offline grouping engine, see [Precision-first photo grouping](GROUPING.md).
+For the standalone offline grouping engine, see [Precision-first photo grouping](docs/GROUPING.md).
 It writes a separate SQLite database and includes a [labeled accuracy benchmark](grouping_benchmark/README.md).
 The desktop gallery continues to use its existing pipeline.
 

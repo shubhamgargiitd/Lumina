@@ -15,9 +15,16 @@ struct BackendProcess {
     #[cfg(windows)]
     _job: Option<std::os::windows::io::OwnedHandle>,
     url: String,
+    token: String,
     port: u16,
     child: Option<CommandChild>,
     exited: mpsc::Receiver<()>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct BackendConnection {
+    url: String,
+    token: String,
 }
 
 struct BackendState(Mutex<Option<BackendProcess>>);
@@ -29,6 +36,66 @@ fn get_backend_url(state: State<'_, BackendState>) -> String {
         .as_ref()
         .map(|b| b.url.clone())
         .unwrap_or_else(|| "http://127.0.0.1:8765".to_string())
+}
+
+#[tauri::command]
+fn get_backend_connection(state: State<'_, BackendState>) -> BackendConnection {
+    let guard = state.0.lock().expect("backend state poisoned");
+    guard
+        .as_ref()
+        .map(|b| BackendConnection {
+            url: b.url.clone(),
+            token: b.token.clone(),
+        })
+        .unwrap_or_else(|| BackendConnection {
+            url: "http://127.0.0.1:8765".to_string(),
+            token: String::new(),
+        })
+}
+
+#[cfg(windows)]
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(
+        h_algorithm: *mut std::ffi::c_void,
+        pb_buffer: *mut u8,
+        cb_buffer: u32,
+        dw_flags: u32,
+    ) -> i32;
+}
+
+fn generate_session_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    #[cfg(windows)]
+    {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(format!("Could not generate session token (BCryptGenRandom {status:#x})"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        let mut urandom = std::fs::File::open("/dev/urandom")
+            .map_err(|err| format!("Could not open /dev/urandom: {err}"))?;
+        urandom
+            .read_exact(&mut bytes)
+            .map_err(|err| format!("Could not read random bytes: {err}"))?;
+    }
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 fn find_free_port() -> std::io::Result<u16> {
@@ -81,8 +148,10 @@ fn spawn_backend(app: &tauri::AppHandle) -> Result<BackendProcess, String> {
                 .next()
                 .and_then(|p| p.parse::<u16>().ok())
                 .unwrap_or(8765);
+            let token = std::env::var("LUMINA_SESSION_TOKEN").unwrap_or_default();
             return Ok(BackendProcess {
                 url: trimmed,
+                token,
                 port,
                 #[cfg(windows)]
                 _job: None,
@@ -93,6 +162,7 @@ fn spawn_backend(app: &tauri::AppHandle) -> Result<BackendProcess, String> {
     }
 
     let port = find_free_port().map_err(|err| format!("Could not reserve a local port: {err}"))?;
+    let token = generate_session_token()?;
     let url = format!("http://127.0.0.1:{port}");
     let parent_pid = std::process::id().to_string();
     let port_str = port.to_string();
@@ -124,6 +194,7 @@ fn spawn_backend(app: &tauri::AppHandle) -> Result<BackendProcess, String> {
                 .env("GALLERY_GROUPING_WEIGHTS", repo_root.join("data/grouping/weights"));
         }
         command
+            .env("LUMINA_SESSION_TOKEN", &token)
             .args([
                 "-m",
                 "backend.main",
@@ -145,6 +216,7 @@ fn spawn_backend(app: &tauri::AppHandle) -> Result<BackendProcess, String> {
             .map_err(|e| format!("Failed to prepare gallery-backend sidecar: {e}"))?
             .env("GALLERY_MODELS_DIR", &models)
             .env("GALLERY_GROUPING_WEIGHTS", models.join("grouping/weights"))
+            .env("LUMINA_SESSION_TOKEN", &token)
             .env("HF_HUB_OFFLINE", "1")
             .env("NO_ALBUMENTATIONS_UPDATE", "1")
             .args([
@@ -203,6 +275,7 @@ fn spawn_backend(app: &tauri::AppHandle) -> Result<BackendProcess, String> {
 
     Ok(BackendProcess {
         url,
+        token,
         port,
         #[cfg(windows)]
         _job: Some(job),
@@ -211,11 +284,19 @@ fn spawn_backend(app: &tauri::AppHandle) -> Result<BackendProcess, String> {
     })
 }
 
-fn send_http_shutdown(port: u16) -> std::io::Result<()> {
+fn send_http_shutdown(port: u16, token: &str) -> std::io::Result<()> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(350))?;
     stream.set_write_timeout(Some(Duration::from_millis(350)))?;
-    write!(stream, "POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    let auth_header = if token.is_empty() {
+        String::new()
+    } else {
+        format!("X-Lumina-Token: {token}\r\n")
+    };
+    write!(
+        stream,
+        "POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_header}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    )
 }
 
 fn shutdown_backend(app: &tauri::AppHandle) {
@@ -230,7 +311,7 @@ fn shutdown_backend(app: &tauri::AppHandle) {
             if !matches!(proc.exited.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                 return;
             }
-            if send_http_shutdown(proc.port).is_ok()
+            if send_http_shutdown(proc.port, &proc.token).is_ok()
                 && proc.exited.recv_timeout(Duration::from_secs(8)).is_ok()
             {
                 return;
@@ -249,7 +330,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .manage(BackendState(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![get_backend_url])
+        .invoke_handler(tauri::generate_handler![get_backend_url, get_backend_connection])
         .setup(|app| {
             let proc = spawn_backend(app.handle())?;
             let state = app.state::<BackendState>();
@@ -273,4 +354,19 @@ pub fn run() {
             shutdown_backend(app_handle);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_session_token;
+
+    #[test]
+    fn generates_unique_256_bit_hex_tokens() {
+        let t1 = generate_session_token().expect("token 1");
+        let t2 = generate_session_token().expect("token 2");
+        assert_eq!(t1.len(), 64);
+        assert_eq!(t2.len(), 64);
+        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+    }
 }

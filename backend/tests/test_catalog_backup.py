@@ -59,6 +59,9 @@ def test_rotation_only_automatics_and_failure_is_atomic(tmp_path, monkeypatch):
 def test_api_and_pre_migration_snapshot(tmp_path, monkeypatch):
     db = Database(tmp_path / "gallery.db")
     with db.write_tx() as c:
+        for trig in ("tr_photos_fts_ai", "tr_photos_fts_au", "tr_photos_fts_ad"):
+            c.execute(f"DROP TRIGGER IF EXISTS {trig}")
+        c.execute("DROP TABLE IF EXISTS photos_fts")
         c.execute("ALTER TABLE photos DROP COLUMN lens_model")
     db.close()
     app = create_app(AppConfig(), tmp_path)

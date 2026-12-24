@@ -245,6 +245,8 @@ def run_face_pipeline(
     cfg: FacesConfig,
     hardware_cfg: HardwareConfig,
     progress_cb: Optional[Callable[[int, int, str, int], None]] = None,
+    *,
+    cache_store: Optional[PersistentCacheStore] = None,
 ) -> Dict[str, int]:
     """Detects faces on pending photos and clusters all faces with cosine DBSCAN."""
     pending = db.get_pending_face_photos()
@@ -268,165 +270,170 @@ def run_face_pipeline(
                 db.save_photo_faces_batch(pending_face_batch)
                 pending_face_batch.clear()
 
-        cache = PersistentCacheStore(data_dir)
+        owns_cache = cache_store is None
+        cache = cache_store if cache_store is not None else PersistentCacheStore(data_dir)
         try:
-            miss_primary: List[Dict[str, Any]] = []
-            miss_dup_ids_by_sha: Dict[str, List[int]] = {}
-            seen_miss_sha: set[str] = set()
-            hit_count = 0
+            with cache.batch(flush_every=32):
+                miss_primary: List[Dict[str, Any]] = []
+                miss_dup_ids_by_sha: Dict[str, List[int]] = {}
+                seen_miss_sha: set[str] = set()
+                hit_count = 0
 
-            for photo in pending:
-                sha = str(photo.get("sha256") or "")
-                pid = int(photo["id"])
-                cached_rows = (
-                    cache.get_faces(sha, lookup_fp, DEFAULT_PREPROC_VERSION, settings_hash)
-                    if sha
-                    else None
-                )
-                if cached_rows is not None:
-                    face_cache_hits += 1
-                    total_detected_now += len(cached_rows)
-                    pending_face_batch.append((pid, cached_rows))
-                    hit_count += 1
-                    if len(pending_face_batch) >= db_batch_size:
-                        _flush_face_batch()
-                    if progress_cb:
-                        progress_cb(
-                            hit_count,
-                            total_pending,
-                            f"Detecting faces ({hit_count}/{total_pending})",
-                            total_detected_now,
-                        )
-                elif sha and sha in seen_miss_sha:
-                    miss_dup_ids_by_sha.setdefault(sha, []).append(pid)
-                else:
-                    if sha:
-                        seen_miss_sha.add(sha)
-                    miss_primary.append(photo)
+                for photo in pending:
+                    sha = str(photo.get("sha256") or "")
+                    pid = int(photo["id"])
+                    cached_rows = (
+                        cache.get_faces(sha, lookup_fp, DEFAULT_PREPROC_VERSION, settings_hash)
+                        if sha
+                        else None
+                    )
+                    if cached_rows is not None:
+                        face_cache_hits += 1
+                        total_detected_now += len(cached_rows)
+                        pending_face_batch.append((pid, cached_rows))
+                        hit_count += 1
+                        if len(pending_face_batch) >= db_batch_size:
+                            _flush_face_batch()
+                        if progress_cb:
+                            progress_cb(
+                                hit_count,
+                                total_pending,
+                                f"Detecting faces ({hit_count}/{total_pending})",
+                                total_detected_now,
+                            )
+                    elif sha and sha in seen_miss_sha:
+                        miss_dup_ids_by_sha.setdefault(sha, []).append(pid)
+                    else:
+                        if sha:
+                            seen_miss_sha.add(sha)
+                        miss_primary.append(photo)
 
-            _flush_face_batch()
+                _flush_face_batch()
 
-            provider_info: Dict[str, Any] = {}
-            if miss_primary:
-                analyzer, active_pack_info = _load_face_analyzer(cfg, models_dir, hardware_cfg.prefer_gpu)
-                provider_info = _verify_analyzer_providers(analyzer, hardware_cfg.prefer_gpu)
-                prefetch_window = 8
-                miss_by_id = {int(p["id"]): p for p in miss_primary}
-                try:
-                    with ThreadPoolExecutor(max_workers=4) as executor:
-                        pending_iter = iter(miss_primary)
-                        in_flight: deque = deque()
-                        for _ in range(min(prefetch_window, len(miss_primary))):
-                            in_flight.append(executor.submit(_prefetch_face_image, next(pending_iter)))
+                provider_info: Dict[str, Any] = {}
+                if miss_primary:
+                    analyzer, active_pack_info = _load_face_analyzer(cfg, models_dir, hardware_cfg.prefer_gpu)
+                    provider_info = _verify_analyzer_providers(analyzer, hardware_cfg.prefer_gpu)
+                    prefetch_window = 8
+                    miss_by_id = {int(p["id"]): p for p in miss_primary}
+                    try:
+                        with ThreadPoolExecutor(max_workers=4) as executor:
+                            pending_iter = iter(miss_primary)
+                            in_flight: deque = deque()
+                            for _ in range(min(prefetch_window, len(miss_primary))):
+                                in_flight.append(executor.submit(_prefetch_face_image, next(pending_iter)))
 
-                        idx = hit_count
-                        while in_flight:
-                            future = in_flight.popleft()
-                            next_photo = next(pending_iter, None)
-                            if next_photo is not None:
-                                in_flight.append(executor.submit(_prefetch_face_image, next_photo))
+                            idx = hit_count
+                            while in_flight:
+                                future = in_flight.popleft()
+                                next_photo = next(pending_iter, None)
+                                if next_photo is not None:
+                                    in_flight.append(executor.submit(_prefetch_face_image, next_photo))
 
-                            idx += 1
-                            photo_id, bgr, orig_w, orig_h, err = future.result()
-                            photo_meta = miss_by_id[photo_id]
-                            sha = str(photo_meta.get("sha256") or "")
-                            face_rows: List[Dict[str, Any]] = []
-                            detection_ok = False
-                            if err is not None or bgr is None:
-                                logger.warning("Face detection skipped for %s", err)
-                            else:
-                                try:
-                                    det_h, det_w = bgr.shape[:2]
-                                    face_model_calls += 1
-                                    detected = analyzer.get(bgr)
-                                    for face in detected:
-                                        score = float(getattr(face, "det_score", 0.0))
-                                        if score < cfg.det_thresh:
-                                            continue
-                                        emb = getattr(face, "normed_embedding", None)
-                                        if emb is None:
-                                            raw_emb = getattr(face, "embedding", None)
-                                            if raw_emb is None:
-                                                continue
-                                            emb = raw_emb
-                                        bbox = face.bbox
-                                        x1 = max(0.0, min(1.0, float(bbox[0]) / float(det_w)))
-                                        y1 = max(0.0, min(1.0, float(bbox[1]) / float(det_h)))
-                                        x2 = max(0.0, min(1.0, float(bbox[2]) / float(det_w)))
-                                        y2 = max(0.0, min(1.0, float(bbox[3]) / float(det_h)))
-
-                                        face_px_w = (x2 - x1) * orig_w
-                                        face_px_h = (y2 - y1) * orig_h
-                                        if min(face_px_w, face_px_h) < cfg.min_face_size_px:
-                                            continue
-
-                                        emb_arr = np.asarray(emb, dtype=np.float32).reshape(-1)
-                                        eye_res = assess_face_eye_state(
-                                            bgr,
-                                            face,
-                                            det_w=det_w,
-                                            det_h=det_h,
-                                            orig_w=orig_w,
-                                            orig_h=orig_h,
-                                        )
-                                        face_sharp = compute_face_sharpness(bgr, bbox)
-                                        face_rows.append(
-                                            {
-                                                "bbox_x1": x1,
-                                                "bbox_y1": y1,
-                                                "bbox_x2": x2,
-                                                "bbox_y2": y2,
-                                                "det_score": score,
-                                                "embedding": vector_to_blob(emb_arr),
-                                                "embedding_model": cfg.model_name,
-                                                "embedding_fingerprint": (
-                                                    active_pack_info.model_fingerprint
-                                                    if active_pack_info is not None
-                                                    else None
-                                                ),
-                                                "preprocessing_version": DEFAULT_PREPROC_VERSION,
-                                                "embedding_dim": int(emb_arr.shape[0]),
-                                                "eye_state": eye_res.state,
-                                                "eye_openness": eye_res.openness,
-                                                "face_sharpness": face_sharp,
-                                            }
-                                        )
-                                    detection_ok = True
-                                    total_detected_now += len(face_rows)
-                                except Exception as exc:
-                                    logger.warning("Face detection failed for photo %s: %s", photo_id, exc, exc_info=True)
-
-                            if detection_ok and sha:
-                                try:
-                                    cache.put_faces(sha, lookup_fp, DEFAULT_PREPROC_VERSION, settings_hash, face_rows)
-                                except Exception as exc:
-                                    logger.warning("Could not write face cache entry for %s: %s", sha[:12], exc)
-
-                            pending_face_batch.append((photo_id, face_rows))
-                            for dup_pid in miss_dup_ids_by_sha.pop(sha, []):
                                 idx += 1
-                                face_cache_hits += 1
-                                total_detected_now += len(face_rows)
-                                pending_face_batch.append((dup_pid, [dict(r) for r in face_rows]))
+                                photo_id, bgr, orig_w, orig_h, err = future.result()
+                                photo_meta = miss_by_id[photo_id]
+                                sha = str(photo_meta.get("sha256") or "")
+                                face_rows: List[Dict[str, Any]] = []
+                                detection_ok = False
+                                if err is not None or bgr is None:
+                                    logger.warning("Face detection skipped for %s", err)
+                                else:
+                                    try:
+                                        det_h, det_w = bgr.shape[:2]
+                                        face_model_calls += 1
+                                        detected = analyzer.get(bgr)
+                                        for face in detected:
+                                            score = float(getattr(face, "det_score", 0.0))
+                                            if score < cfg.det_thresh:
+                                                continue
+                                            emb = getattr(face, "normed_embedding", None)
+                                            if emb is None:
+                                                raw_emb = getattr(face, "embedding", None)
+                                                if raw_emb is None:
+                                                    continue
+                                                emb = raw_emb
+                                            bbox = face.bbox
+                                            x1 = max(0.0, min(1.0, float(bbox[0]) / float(det_w)))
+                                            y1 = max(0.0, min(1.0, float(bbox[1]) / float(det_h)))
+                                            x2 = max(0.0, min(1.0, float(bbox[2]) / float(det_w)))
+                                            y2 = max(0.0, min(1.0, float(bbox[3]) / float(det_h)))
 
-                            if len(pending_face_batch) >= db_batch_size:
-                                _flush_face_batch()
+                                            face_px_w = (x2 - x1) * orig_w
+                                            face_px_h = (y2 - y1) * orig_h
+                                            if min(face_px_w, face_px_h) < cfg.min_face_size_px:
+                                                continue
 
-                            if progress_cb:
-                                progress_cb(
-                                    idx,
-                                    total_pending,
-                                    f"Detecting faces ({idx}/{total_pending})",
-                                    total_detected_now,
-                                )
-                finally:
-                    _flush_face_batch()
-                    if hardware_cfg.unload_models_between_stages:
-                        del analyzer
-                        _release_gpu_cache()
+                                            emb_arr = np.asarray(emb, dtype=np.float32).reshape(-1)
+                                            eye_res = assess_face_eye_state(
+                                                bgr,
+                                                face,
+                                                det_w=det_w,
+                                                det_h=det_h,
+                                                orig_w=orig_w,
+                                                orig_h=orig_h,
+                                            )
+                                            face_sharp = compute_face_sharpness(bgr, bbox)
+                                            face_rows.append(
+                                                {
+                                                    "bbox_x1": x1,
+                                                    "bbox_y1": y1,
+                                                    "bbox_x2": x2,
+                                                    "bbox_y2": y2,
+                                                    "det_score": score,
+                                                    "embedding": vector_to_blob(emb_arr),
+                                                    "embedding_model": cfg.model_name,
+                                                    "embedding_fingerprint": (
+                                                        active_pack_info.model_fingerprint
+                                                        if active_pack_info is not None
+                                                        else None
+                                                    ),
+                                                    "preprocessing_version": DEFAULT_PREPROC_VERSION,
+                                                    "embedding_dim": int(emb_arr.shape[0]),
+                                                    "eye_state": eye_res.state,
+                                                    "eye_openness": eye_res.openness,
+                                                    "face_sharpness": face_sharp,
+                                                }
+                                            )
+                                        detection_ok = True
+                                        total_detected_now += len(face_rows)
+                                    except Exception as exc:
+                                        logger.warning("Face detection failed for photo %s: %s", photo_id, exc, exc_info=True)
+
+                                if detection_ok and sha:
+                                    try:
+                                        cache.put_faces(sha, lookup_fp, DEFAULT_PREPROC_VERSION, settings_hash, face_rows)
+                                    except Exception as exc:
+                                        logger.warning("Could not write face cache entry for %s: %s", sha[:12], exc)
+
+                                pending_face_batch.append((photo_id, face_rows))
+                                for dup_pid in miss_dup_ids_by_sha.pop(sha, []):
+                                    idx += 1
+                                    face_cache_hits += 1
+                                    total_detected_now += len(face_rows)
+                                    pending_face_batch.append((dup_pid, [dict(r) for r in face_rows]))
+
+                                if len(pending_face_batch) >= db_batch_size:
+                                    _flush_face_batch()
+
+                                if progress_cb:
+                                    progress_cb(
+                                        idx,
+                                        total_pending,
+                                        f"Detecting faces ({idx}/{total_pending})",
+                                        total_detected_now,
+                                    )
+                    finally:
+                        _flush_face_batch()
+                        if hardware_cfg.unload_models_between_stages:
+                            del analyzer
+                            _release_gpu_cache()
         finally:
             _flush_face_batch()
-            cache.close()
+            if owns_cache:
+                cache.close()
+            else:
+                cache.flush()
 
         elapsed = time.perf_counter() - stage_start
         throughput = (total_pending / elapsed) if elapsed > 0 else 0.0

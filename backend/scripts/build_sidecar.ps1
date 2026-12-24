@@ -52,6 +52,13 @@ Write-Host "Building PyInstaller sidecar (--onedir): $OutName"
     --collect-all timm `
     --collect-all safetensors `
     --collect-all insightface `
+    --exclude-module pytest `
+    --exclude-module matplotlib `
+    --exclude-module tkinter `
+    --exclude-module torch.testing `
+    --exclude-module scipy.tests `
+    --exclude-module numpy.tests `
+    --exclude-module sklearn.tests `
     --hidden-import uvicorn.logging `
     --hidden-import uvicorn.loops.auto `
     --hidden-import uvicorn.protocols.http.auto `

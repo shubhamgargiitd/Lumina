@@ -24,6 +24,9 @@ def test_migrate_legacy_gallery_twice(tmp_path):
     photo = db.upsert_photo(_make_photo_record(folder["id"], str(tmp_path / "a.jpg"), "a.jpg", "old"))
     db.close()
     with sqlite3.connect(path) as conn:
+        for trig in ("tr_photos_fts_ai", "tr_photos_fts_au", "tr_photos_fts_ad"):
+            conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
+        conn.execute("DROP TABLE IF EXISTS photos_fts")
         conn.execute("DROP INDEX idx_photos_scene_cat")
         conn.execute("ALTER TABLE photos DROP COLUMN scene_category")
         conn.execute("ALTER TABLE person_overrides DROP COLUMN merged_into_anchor_face_id")
@@ -74,15 +77,12 @@ def test_unchanged_repaired_thumbnail_preserves_faces_and_changed_hash_expires(t
     ingest_folder(db, folder, data, cfg)
     row = next(iter(db.get_folder_photo_index(folder["id"]).values()))
     with db.write_tx() as conn:
-        conn.execute("INSERT INTO photo_hashes VALUES (?, 'existing')", (row["id"],))
         conn.execute("UPDATE photos SET faces_processed=1")
     (data / "thumbnails" / row["thumbnail_path"]).unlink()
     ingest_folder(db, folder, data, cfg)
     assert db.get_conn().execute("SELECT faces_processed FROM photos").fetchone()[0] == 1
-    assert db.get_conn().execute("SELECT phash FROM photo_hashes").fetchone()[0] == "existing"
     Image.new("RGB", (16, 16), "blue").save(path)
     ingest_folder(db, folder, data, cfg)
-    assert db.get_conn().execute("SELECT count(*) FROM photo_hashes").fetchone()[0] == 0
     db.close()
 
 

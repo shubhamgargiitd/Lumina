@@ -1,7 +1,12 @@
 import { useEffect, useState } from "react";
-import { CopyCheck, Heart, Images, Loader2 } from "lucide-react";
-import { fetchDuplicates } from "../api/client";
-import type { DuplicateGroup, DuplicatePhotoItem, PhotoSummary } from "../api/types";
+import { CopyCheck, Heart, Images, Loader2, Sparkles } from "lucide-react";
+import { fetchDuplicates, resolveStackReviewSuggestion } from "../api/client";
+import type {
+  DuplicateGroup,
+  DuplicatePhotoItem,
+  PhotoSummary,
+  StackReviewSuggestion,
+} from "../api/types";
 import { ComparePhotos } from "./ComparePhotos";
 import { favoriteOf } from "./libraryUtils";
 
@@ -53,33 +58,54 @@ export function DuplicatesView({
   onSelectPhoto,
 }: DuplicatesViewProps) {
   const [groups, setGroups] = useState<DuplicateGroup[]>([]);
+  const [suggestions, setSuggestions] = useState<StackReviewSuggestion[]>([]);
   const [totalDupPhotos, setTotalDupPhotos] = useState(0);
   const [comparingGroup, setComparingGroup] = useState<PhotoSummary[] | null>(null);
   const [loading, setLoading] = useState(true);
+  const [resolvingId, setResolvingId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
+  const loadDuplicates = async (cancelledRef?: { current: boolean }) => {
     setLoading(true);
     setError(null);
     setComparingGroup(null);
-    void fetchDuplicates(baseUrl)
-      .then((res) => {
-        if (cancelled) return;
-        setGroups(res.groups);
-        setTotalDupPhotos(res.total_duplicate_photos);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setError(err instanceof Error ? err.message : "Failed to load duplicates");
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    try {
+      const res = await fetchDuplicates(baseUrl);
+      if (cancelledRef?.current) return;
+      setGroups(res.groups);
+      setSuggestions(res.suggestions ?? []);
+      setTotalDupPhotos(res.total_duplicate_photos);
+    } catch (err) {
+      if (cancelledRef?.current) return;
+      setError(err instanceof Error ? err.message : "Failed to load duplicates");
+    } finally {
+      if (!cancelledRef?.current) setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const cancelledRef = { current: false };
+    void loadDuplicates(cancelledRef);
     return () => {
-      cancelled = true;
+      cancelledRef.current = true;
     };
   }, [baseUrl, refreshKey]);
+
+  const handleResolveSuggestion = async (
+    suggestionId: number,
+    action: "accept" | "dismiss"
+  ) => {
+    setResolvingId(suggestionId);
+    setError(null);
+    try {
+      await resolveStackReviewSuggestion(baseUrl, suggestionId, action);
+      await loadDuplicates();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update suggestion");
+    } finally {
+      setResolvingId(null);
+    }
+  };
 
   if (loading) {
     return (
@@ -97,7 +123,7 @@ export function DuplicatesView({
     );
   }
 
-  if (groups.length === 0) {
+  if (groups.length === 0 && suggestions.length === 0) {
     return (
       <div className="flex h-full flex-col items-center justify-center px-6 text-center">
         <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-zinc-900 ring-1 ring-zinc-800">
@@ -105,7 +131,7 @@ export function DuplicatesView({
         </div>
         <p className="text-sm font-medium text-zinc-200">No near-duplicate photos found</p>
         <p className="mt-1 max-w-sm text-xs text-zinc-500">
-          Photos with high perceptual hash and CLIP similarity will appear here for read-only inspection.
+          Exact copies and near-duplicate stacks from the grouping engine will appear here for inspection.
         </p>
       </div>
     );
@@ -145,10 +171,10 @@ export function DuplicatesView({
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-medium text-zinc-200">
                   Group #{group.group_id} · {group.photos.length} photos
+                  {group.kind ? ` · ${group.kind === "exact" ? "Exact copy" : "Near duplicate"}` : ""}
                 </span>
                 <div className="flex items-center gap-3 text-zinc-400">
-                  <span>CLIP {(group.max_clip_similarity * 100).toFixed(1)}%</span>
-                  <span>pHash Δ {group.min_hamming_distance}</span>
+                  <span>{group.reason || `CLIP ${(group.max_clip_similarity * 100).toFixed(1)}%`}</span>
                   {summaries.length >= 2 && (
                     <button
                       type="button"
@@ -213,6 +239,69 @@ export function DuplicatesView({
           );
         })}
       </div>
+
+      {suggestions.length > 0 && (
+        <div className="mt-6">
+          <div className="mb-3 flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-indigo-400" />
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+              Pending Duplicate Suggestions ({suggestions.length})
+            </h3>
+          </div>
+          <div className="space-y-3">
+            {suggestions.map((sug) => {
+              const isBusy = busy || resolvingId === sug.id;
+              return (
+                <div
+                  key={sug.id}
+                  className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800/80 bg-zinc-900/50 p-3"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-1.5">
+                      <img
+                        src={`${baseUrl}${sug.left_thumbnail_url}`}
+                        alt={sug.left_file_name}
+                        className="h-12 w-12 rounded-lg object-cover bg-zinc-950"
+                      />
+                      <img
+                        src={`${baseUrl}${sug.right_thumbnail_url}`}
+                        alt={sug.right_file_name}
+                        className="h-12 w-12 rounded-lg object-cover bg-zinc-950"
+                      />
+                    </div>
+                    <div className="text-xs">
+                      <p className="font-medium text-zinc-200">
+                        {sug.left_file_name} ↔ {sug.right_file_name}
+                      </p>
+                      <p className="mt-0.5 text-zinc-400">
+                        {sug.reason} · {(sug.confidence * 100).toFixed(0)}%
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleResolveSuggestion(sug.id, "accept")}
+                      className="surface-btn h-7 px-2.5 text-[11px]"
+                    >
+                      Accept
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleResolveSuggestion(sug.id, "dismiss")}
+                      className="surface-btn h-7 px-2.5 text-[11px]"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

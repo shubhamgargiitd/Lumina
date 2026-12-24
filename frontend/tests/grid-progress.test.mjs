@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { gridLayout, observeGridWidth } from "../src/components/gridLayout.ts";
 import { createBackendStatusPoller } from "../src/hooks/backendStatusPoller.ts";
-import { deriveProgressDisplay, parseProgressEvent } from "../src/hooks/progressUtils.ts";
+import {
+  deriveProgressDisplay,
+  isAbortError,
+  parseProgressEvent,
+  resolveStageRefreshTargets,
+} from "../src/hooks/progressUtils.ts";
 import { subscribeProgress } from "../src/hooks/subscribeProgress.ts";
 
 function withGlobals(t, overrides) {
@@ -441,4 +446,34 @@ test("backendStatusPoller manual retry aborts hung attempt and stop prevents lat
   lateResolve({ status: "ok", version: "0.1.0", db_ready: true, gpu_available: false, device_name: "CPU", active_job: null });
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(afterStopSnapshots.length, countBeforeStop);
+});
+
+test("resolveStageRefreshTargets invalidates only affected slices per stage transition", () => {
+  assert.equal(resolveStageRefreshTargets(undefined, undefined), null);
+  assert.equal(resolveStageRefreshTargets("ingesting", undefined), null);
+  assert.equal(resolveStageRefreshTargets("grouping", "grouping"), null);
+  assert.deepEqual(resolveStageRefreshTargets("grouping", "ingesting"), {
+    stats: true,
+    folders: true,
+    grid: true,
+  });
+  assert.deepEqual(resolveStageRefreshTargets("faces", "grouping"), {
+    stats: true,
+    grid: true,
+  });
+  assert.deepEqual(resolveStageRefreshTargets("locations", "faces"), {
+    stats: true,
+    people: true,
+  });
+  assert.deepEqual(resolveStageRefreshTargets("scenes", "locations"), {
+    stats: true,
+    trips: true,
+  });
+  assert.deepEqual(resolveStageRefreshTargets("error", "faces"), {
+    stats: true,
+    folders: true,
+  });
+  assert.equal(isAbortError(Object.assign(new Error("aborted"), { name: "AbortError" })), true);
+  assert.equal(isAbortError(new Error("other")), false);
+  assert.equal(isAbortError(null), false);
 });

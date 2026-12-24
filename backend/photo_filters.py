@@ -1,9 +1,38 @@
 """Shared SQL predicates for gallery browsing, text search and image similarity."""
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 from pydantic import BaseModel, Field
+
+
+def _normalize_fts_text(text: str) -> str:
+    return text.replace("ß", "ss").replace("ẞ", "ss")
+
+
+def _quote_fts_phrase(text: str) -> str:
+    return '"' + _normalize_fts_text(text).replace('"', '""') + '"'
+
+
+def fts_match_expr(
+    columns: Sequence[str],
+    query: str,
+    *,
+    split_tokens: bool = False,
+) -> str | None:
+    """Build a safe FTS5 trigram MATCH expression, or None when below 3 characters."""
+    clean = _normalize_fts_text(query.strip())
+    if not clean:
+        return None
+    col_spec = columns[0] if len(columns) == 1 else "{" + " ".join(columns) + "}"
+    if split_tokens:
+        tokens = [tok for tok in clean.split() if len(tok) >= 3]
+        if not tokens:
+            return None
+        return " AND ".join(f"{col_spec} : {_quote_fts_phrase(tok)}" for tok in tokens)
+    if len(clean) < 3:
+        return None
+    return f"{col_spec} : {_quote_fts_phrase(clean)}"
 
 
 class LibraryFilters(BaseModel):
@@ -67,13 +96,25 @@ def photo_predicates(
             where.append(("" if library.has_faces else "NOT ") +
                          "EXISTS (SELECT 1 FROM faces f WHERE f.photo_id=p.id)")
         if library.filename and library.filename.strip():
+            raw_fn = library.filename.strip()
+            fts_expr = fts_match_expr(("file_name",), raw_fn)
+            if fts_expr is not None:
+                where.append("p.id IN (SELECT rowid FROM photos_fts WHERE photos_fts MATCH ?)")
+                params.append(fts_expr)
             # Treat percent and underscore literally, even for camera names like IMG_1001.
             where.append("instr(casefold(p.file_name), ?) > 0")
-            params.append(library.filename.strip().casefold())
+            params.append(raw_fn.casefold())
         if library.camera and library.camera.strip():
+            raw_cam = library.camera.strip()
+            fts_expr = fts_match_expr(
+                ("camera_make", "camera_model", "lens_model"), raw_cam, split_tokens=True
+            )
+            if fts_expr is not None:
+                where.append("p.id IN (SELECT rowid FROM photos_fts WHERE photos_fts MATCH ?)")
+                params.append(fts_expr)
             where.append(
                 "instr(casefold(COALESCE(p.camera_make, '') || ' ' || COALESCE(p.camera_model, '') "
                 "|| ' ' || COALESCE(p.lens_model, '')), ?) > 0"
             )
-            params.append(library.camera.strip().casefold())
+            params.append(raw_cam.casefold())
     return where, params

@@ -100,9 +100,20 @@ const cases = {
   deleteFaceRejection:[1,5],
   fetchSettings:[],updateSettings:[{scenes:{batch_size_gpu:12}}],triggerRecluster:[],
   fetchCacheStats:[],rebuildCaches:[true],
+  establishBackendSession:[],
   searchPhotos:[{filter:{...filter,similar_to:1},offset:0,limit:120}],fetchDuplicates:[.96,10]
 };
 for(const [name,args] of Object.entries(cases)) await client[name](base,...args);
-assert.deepEqual(Object.keys(client).filter(k=>!["resolveBackendUrl","isTauriRuntime","pickFolderNative"].includes(k)).sort(),Object.keys(cases).sort());
-assert.ok(schema.paths["/events/progress"].get && schema.paths["/api/shutdown"].post);
+assert.deepEqual(
+  Object.keys(client).filter(k=>![
+    "resolveBackendUrl",
+    "resolveBackendConnection",
+    "setBackendToken",
+    "hasBackendToken",
+    "isTauriRuntime",
+    "pickFolderNative",
+  ].includes(k)).sort(),
+  Object.keys(cases).sort()
+);
+assert.ok(schema.paths["/events/progress"].get && schema.paths["/api/shutdown"].post && schema.paths["/api/auth/session"].post);
 console.log(calls.length+" client methods matched FastAPI methods, paths, query keys and request body fields; progress and shutdown routes present.");

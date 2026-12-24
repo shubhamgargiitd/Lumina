@@ -22,6 +22,16 @@ def test_build_sidecar_uses_onedir_and_avoids_duplicate_onnxruntime_data() -> No
     assert "--collect-all timm" in script
     assert "--collect-all safetensors" in script
     assert "insightface\\data\\objects" in script
+    for excluded in (
+        "--exclude-module pytest",
+        "--exclude-module matplotlib",
+        "--exclude-module tkinter",
+        "--exclude-module torch.testing",
+        "--exclude-module scipy.tests",
+        "--exclude-module numpy.tests",
+        "--exclude-module sklearn.tests",
+    ):
+        assert excluded in script
 
     dev_ps1 = (REPO_ROOT / "scripts" / "dev.ps1").read_text(encoding="utf-8")
     assert "cab*.cab" in dev_ps1
