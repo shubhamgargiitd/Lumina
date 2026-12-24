@@ -7,7 +7,9 @@ import zipfile
 
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 
+from backend.api import create_app
 from backend.config import AppConfig
 from backend.db import Database, utc_now_iso, vector_to_blob
 from backend.pipelines.face_adapter import (
@@ -32,8 +34,9 @@ def test_v2_2_inventory_and_strict_offline_guard(tmp_path: Path) -> None:
     assert "buffalo_s" in inv["installed_usable_models"]
     assert inv["packs"]["buffalo_s"]["usable"] is True
     assert inv["packs"]["buffalo_s"]["embedding_dim"] == 512
-    assert inv["packs"]["buffalo_l"]["usable"] is False
-    assert inv["packs"]["buffalo_l"]["provenance"] == "absent"
+    empty = inventory_face_models(tmp_path / "empty_models")
+    assert empty["packs"]["buffalo_l"]["usable"] is False
+    assert empty["packs"]["buffalo_l"]["provenance"] == "absent"
 
     # Must fail fast offline without downloading anything
     with pytest.raises(OfflineModelError):
@@ -180,15 +183,30 @@ def test_v2_2_preprocessing_and_embedding_space_isolation(tmp_path: Path) -> Non
     )
     assert ex_mat.shape == (2, 512)
     assert ex_dim == 512
+    # A standalone snapshot lacks config.yaml. Recover a single known model
+    # from its face records so future scans never mix the two spaces.
+    with db.write_tx() as conn:
+        conn.execute("UPDATE faces SET embedding_model='buffalo_l'")
+    db.close()
+    with TestClient(create_app(AppConfig(), data_dir, defer_probe=True)) as client:
+        assert client.get("/api/settings").json()["faces"]["model_name"] == "buffalo_l"
 
 
 def test_v2_2_real_package_benchmark_suite() -> None:
     report = run_benchmark_suite(_models_dir(), split_filter="holdout", prefer_gpu=False)
     assert report["source_kind"] == "package_fixture_stress_test"
-    assert "buffalo_l" in report["pending_models"]
-    assert len(report["comparisons"]) == 3  # centroid, multi_reference, clahe_luma_v1
+    expected = {"buffalo_s"}
+    if report["inventory"]["packs"]["buffalo_l"]["usable"]:
+        expected.add("buffalo_l")
+    else:
+        assert "buffalo_l" in report["pending_models"]
+    assert {c["model_name"] for c in report["comparisons"]} == expected
+    assert len(report["comparisons"]) == 3 * len(expected)
     for comp in report["comparisons"]:
-        assert comp["model_name"] == "buffalo_s"
+        assert comp["examples_evaluated"] == 42
+        assert comp["top1_retrieval"]["denominator"] > 0
+        assert comp["top1_retrieval"]["numerator"] <= comp["top5_retrieval"]["numerator"]
+        assert comp["stage_errors"]["embedding_failures"] == 0
         assert comp["embedding_dim"] == 512
         assert "stage_errors" in comp
         assert "by_condition" in comp

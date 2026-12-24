@@ -20,13 +20,13 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import csv
-from dataclasses import asdict
+from contextlib import redirect_stdout
 import json
 from pathlib import Path
 import sys
 import time
 import tracemalloc
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2 as cv
 import numpy as np
@@ -34,9 +34,6 @@ from PIL import Image, ImageOps
 from sklearn.cluster import DBSCAN
 
 from backend.pipelines.face_adapter import (
-    DEFAULT_FACE_MODEL,
-    SUPPORTED_PREPROC_VERSIONS,
-    OfflineModelError,
     inventory_face_models,
     load_offline_face_analyzer,
     preprocess_for_recognition,
@@ -132,63 +129,30 @@ def build_package_fixture_entries() -> List[Dict[str, Any]]:
 
     img_dir = Path(insightface.__file__).resolve().parent / "data" / "images"
     entries: List[Dict[str, Any]] = []
-    tom = img_dir / "Tom_Hanks_54745.png"
-    if tom.is_file():
-        for cond, split, grp in (
-            ("normal", "dev", "tom_0"),
-            ("normal", "holdout", "tom_1"),
-            ("dark", "holdout", "tom_2"),
-            ("blur", "holdout", "tom_3"),
-            ("side_view", "holdout", "tom_4"),
-            ("glasses", "holdout", "tom_5"),
-            ("headwear", "holdout", "tom_6"),
-        ):
-            entries.append(
-                {
-                    "image_path": str(tom),
-                    "person_label": "pkg_subject_a",
-                    "condition": cond,
-                    "split": split,
-                    "photo_group": grp,
-                    "bbox": None,
-                    "in_memory_variant": cond,
-                    "pad_border": True,
-                }
-            )
-    for idx, fname in enumerate(("mask_white.jpg", "mask_blue.jpg", "mask_black.jpg")):
-        p = img_dir / fname
-        if p.is_file():
-            entries.append(
-                {
-                    "image_path": str(p),
-                    "person_label": "pkg_subject_b",
-                    "condition": "headwear" if idx > 0 else "normal",
-                    "split": "holdout" if idx > 0 else "dev",
-                    "photo_group": f"b_{idx}",
-                    "bbox": None,
-                    "in_memory_variant": None,
-                    "pad_border": True,
-                }
-            )
-    t1 = img_dir / "t1.jpg"
-    if t1.is_file():
-        for idx, cond, split, grp in (
-            (0, "normal", "dev", "t1_0"),
-            (1, "normal", "holdout", "t1_1"),
-            (2, "dark", "holdout", "t1_2"),
-        ):
-            entries.append(
-                {
-                    "image_path": str(t1),
-                    "person_label": "pkg_group_neg",
-                    "condition": "same_photo_negative" if idx == 0 else cond,
-                    "split": split,
-                    "photo_group": grp,
-                    "bbox": None,
-                    "in_memory_variant": cond,
-                    "pad_border": False,
-                }
-            )
+    # Anchor the same six subjects for every model. Picking the largest detection
+    # in the group image could silently score different people as the same label.
+    group_boxes = (
+        (.043, .294, .132, .449), (.211, .164, .291, .305),
+        (.362, .301, .447, .469), (.582, .386, .662, .542),
+        (.708, .067, .790, .233), (.883, .308, .959, .452),
+    )
+    samples = [(img_dir / "t1.jpg", box) for box in group_boxes]
+    samples.append((img_dir / "Tom_Hanks_54745.png", None))
+    for index, (path, box) in enumerate(samples):
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing package fixture: {path.name}")
+        for cond in ("normal", "dark", "blur", "side_view", "glasses", "headwear"):
+            entries.append({
+                "image_path": str(path),
+                "person_label": f"fixture_{index}",
+                "condition": cond,
+                "split": "holdout",
+                "photo_group": f"{path.stem}_{cond}",
+                "bbox": None,
+                "fixture_crop": box,
+                "in_memory_variant": cond,
+                "pad_border": box is None,
+            })
     return entries
 
 
@@ -339,6 +303,12 @@ def evaluate_model_config(
             stage_errors["decode_errors"] += 1
             continue
 
+        if box := entry.get("fixture_crop"):
+            h, w = bgr.shape[:2]
+            x1, y1, x2, y2 = box
+            center = (round(w * (x1 + x2) / 2), round(h * (y1 + y2) / 2))
+            side = round(2.2 * max(w * (x2 - x1), h * (y2 - y1)))
+            bgr = cv.getRectSubPix(bgr, (side, side), center)
         bgr = _apply_synthetic_variant(
             bgr,
             entry.get("in_memory_variant"),
@@ -418,6 +388,7 @@ def evaluate_model_config(
     tracemalloc.stop()
 
     # Stage 4: Retrieval (leave-same-burst-out top-5 retrieval)
+    top1_hits = 0
     top5_hits = 0
     top5_total = 0
     false_suggestions = 0
@@ -462,6 +433,8 @@ def evaluate_model_config(
 
         top_labels = [lbl for _, lbl in kept]
         if has_true_gallery:
+            if q["person_label"] == top_labels[0]:
+                top1_hits += 1
             if q["person_label"] in top_labels:
                 top5_hits += 1
                 by_condition[q["condition"]]["top5_hits"] += 1
@@ -499,6 +472,11 @@ def evaluate_model_config(
         "ms_per_image": round(elapsed_ms / max(1, len(entries)), 2),
         "peak_traced_memory_bytes": int(peak_mem),
         "stage_errors": stage_errors,
+        "top1_retrieval": {
+            "numerator": top1_hits,
+            "denominator": top5_total,
+            "value": round(top1_hits / top5_total, 4) if top5_total else None,
+        },
         "top5_retrieval": {
             "numerator": top5_hits,
             "denominator": top5_total,
@@ -530,6 +508,8 @@ def run_benchmark_suite(
     if split_filter:
         entries = [e for e in entries if e["split"] == split_filter]
 
+    if not entries:
+        raise ValueError("No labeled examples match the requested split")
     results: List[Dict[str, Any]] = []
     pending_models: Dict[str, str] = {}
 
@@ -599,12 +579,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--cpu", action="store_true")
     args = parser.parse_args(argv)
 
-    report = run_benchmark_suite(
-        Path(args.models_dir),
-        manifest_path=Path(args.manifest) if args.manifest else None,
-        split_filter=args.split,
-        prefer_gpu=not args.cpu,
-    )
+    # InsightFace writes model diagnostics to stdout. Keep the report valid JSON.
+    with redirect_stdout(sys.stderr):
+        report = run_benchmark_suite(
+            Path(args.models_dir),
+            manifest_path=Path(args.manifest) if args.manifest else None,
+            split_filter=args.split,
+            prefer_gpu=not args.cpu,
+        )
     print(json.dumps(report, indent=2))
     return 0
 

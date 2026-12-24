@@ -1,18 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Undo2, X } from "lucide-react";
 import {
-  addFolder,
-  deleteFolder,
   fetchCategories,
   fetchFolders,
   fetchHealth,
   fetchPeople,
   fetchStats,
   fetchTrips,
-  pickFolderNative,
   renamePerson,
   renameTrip,
-  rescanFolder,
 } from "./api/client";
 import type {
   CategoriesResponse,
@@ -26,8 +22,9 @@ import type {
   TripCluster,
 } from "./api/types";
 import { GalleryHeader } from "./components/GalleryHeader";
-import { AlbumDialog, RemoveFolderDialog } from "./components/LibraryDialogs";
+import { AlbumDialog, RemoveFolderDialog, VerifyFolderDialog } from "./components/LibraryDialogs";
 import { canGroupPhotos, favoriteOf, filterTags, readDensity } from "./components/libraryUtils";
+import { useFolderActions } from "./hooks/useFolderActions";
 import { useLibrary } from "./hooks/useLibrary";
 import { CategoriesView } from "./components/CategoriesView";
 import { DuplicatesView } from "./components/DuplicatesView";
@@ -73,8 +70,6 @@ export function App() {
   const [refinements, setRefinements] = useState<PhotoFilter>({});
   const [similar, setSimilar] = useState<PhotoSummary | null>(null);
   const [similarFilters, setSimilarFilters] = useState<PhotoFilter>({});
-  const [removeFolder, setRemoveFolder] = useState<FolderItem | null>(null);
-  const [removing, setRemoving] = useState(false);
   const [comparing, setComparing] = useState(false);
   const [sort, setSort] = useState<"date_desc" | "date_asc">("date_desc");
   const [searchInput, setSearchInput] = useState("");
@@ -245,50 +240,10 @@ export function App() {
     return () => window.clearTimeout(t);
   }, [toastError]);
 
-  const handleAddFolder = useCallback(async () => {
-    if (!baseUrl) return;
-    try {
-      const picked = await pickFolderNative();
-      if (!picked) return;
-      await addFolder(baseUrl, picked, true);
-      const fl = await fetchFolders(baseUrl);
-      setFolders(fl);
-    } catch (err) {
-      setToastError(err instanceof Error ? err.message : "Failed to add folder");
-    }
-  }, [baseUrl]);
-
-  const handleRescanFolder = useCallback(
-    async (folderId: number) => {
-      if (!baseUrl) return;
-      try {
-        await rescanFolder(baseUrl, folderId);
-        const fl = await fetchFolders(baseUrl);
-        setFolders(fl);
-      } catch (err) {
-        setToastError(err instanceof Error ? err.message : "Failed to rescan folder");
-      }
-    },
-    [baseUrl]
-  );
-
-  const handleDeleteFolder = useCallback(
-    async (folderId: number) => {
-      if (!baseUrl) return;
-      try {
-        setRemoving(true);
-        await deleteFolder(baseUrl, folderId);
-        if (filter.folder_id === folderId) navigate("photos");
-        await refreshAll();
-      } catch (err) {
-        setToastError(err instanceof Error ? err.message : "Failed to remove folder");
-      } finally {
-        setRemoving(false);
-        setRemoveFolder(null);
-      }
-    },
-    [baseUrl, filter.folder_id, refreshAll, navigate]
-  );
+  const { handleAddFolder, handleRescanFolder, handleDeleteFolder, removeFolder, setRemoveFolder,
+    removing, verifyFolder, setVerifyFolder, submitting } = useFolderActions(
+      baseUrl, filter.folder_id, navigate, refreshAll, setFolders, setToastError
+    );
 
   const handleRenamePerson = useCallback(
     async (personId: number, name: string) => {
@@ -340,14 +295,14 @@ export function App() {
   };
   const title = titles[activeTab];
   const favorite = lightbox ? favoriteOf(lightbox.photo, organizer.overrides) : false;
-  const blocked = !!(settingsOpen || lightbox || comparing || removeFolder || organizer.dialog);
+  const blocked = !!(settingsOpen || lightbox || comparing || removeFolder || verifyFolder || organizer.dialog);
 
   return (
     <div className="lumina-shell flex h-full w-full text-zinc-100">
       <Sidebar baseUrl={baseUrl} activeTab={activeTab} scope={filter} onSelectTab={navigate}
         stats={stats} health={health} library={organizer.library} folders={folders}
         onAddFolder={() => void handleAddFolder()} onRescanFolder={id => void handleRescanFolder(id)}
-        onDeleteFolder={setRemoveFolder} onCreateAlbum={() => organizer.showDialog({ action: "create", ids: [] })}
+        onVerifyFolder={setVerifyFolder} onDeleteFolder={setRemoveFolder} onCreateAlbum={() => organizer.showDialog({ action: "create", ids: [] })}
         onSelectAlbum={a => navigate("photos", { album_id: a.id })} onOpenSettings={() => setSettingsOpen(true)}/>
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -515,6 +470,8 @@ export function App() {
       {organizer.dialog && <AlbumDialog baseUrl={baseUrl} state={organizer.dialog} busy={organizer.busy}
         error={organizer.dialogError} albums={organizer.library.albums} onClose={() => organizer.showDialog(null)}
         onSubmit={organizer.submit}/>}
+      {verifyFolder && <VerifyFolderDialog folder={verifyFolder} busy={submitting} onClose={() => setVerifyFolder(null)}
+        onConfirm={() => void handleRescanFolder(verifyFolder.id, true)}/>}
       {removeFolder && <RemoveFolderDialog folder={removeFolder} busy={removing} onClose={() => setRemoveFolder(null)}
         onConfirm={() => void handleDeleteFolder(removeFolder.id)}/>}
       {organizer.notice && <div role={organizer.notice.error ? "alert" : "status"} className="library-toast">

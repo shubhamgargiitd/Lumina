@@ -106,7 +106,7 @@
   .folder-actions { display: flex; position: absolute; right: 5px; top: 4px; visibility: hidden; }
   .folder-actions .icon-btn { width: 26px; height: 27px; }
   .rail-folder:is(:hover,:focus-within) .folder-actions { visibility: visible; }
-  .rail-folder:is(:hover,:focus-within) .nav-item { padding-right: 62px; }
+  .rail-folder:is(:hover,:focus-within) .nav-item { padding-right: 88px; }
   .rail-folder:is(:hover,:focus-within) small { display: none; }
   .library-rail.collapsed { width: 68px; }
   .collapsed :is(.rail-brand,.nav-item,.primary-btn,.rail-section) { justify-content: center; padding: 0; }

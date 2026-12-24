@@ -249,3 +249,31 @@ def test_uvicorn_startup_and_shutdown_with_asgi_transport(tmp_path, monkeypatch,
     output = capsys.readouterr().out
     assert f"READY http://127.0.0.1:{ports[0]}" in output
     print(output)
+
+
+def test_model_choice_validation_and_catalog_lock(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.yaml"
+    models = tmp_path / "models"
+    monkeypatch.setenv("GALLERY_MODELS_DIR", str(models))
+    app = create_app(load_config(), tmp_path, config_path=config_path)
+    with TestClient(app) as client:
+        def choose(name):
+            return client.patch("/api/settings", json={"faces": {"model_name": name}})
+
+        assert choose("../outside").status_code == 422
+        assert choose("buffalo_l").status_code == 422
+        assert not config_path.exists()
+        pack = models / "insightface" / "models" / "buffalo_l"
+        pack.mkdir(parents=True)
+        (pack / "stub.onnx").touch()
+        monkeypatch.setattr("backend.pipelines.face_adapter.inspect_face_model_dir",
+                            lambda path: SimpleNamespace(usable=path == pack))
+        status = client.get("/api/settings").json()["face_model_options"]
+        assert status == {"locked": False, "installed": ["buffalo_l"]}
+        assert choose("buffalo_l").status_code == 200
+        assert load_config(config_path).faces.model_name == "buffalo_l"
+        app.state.db.add_or_get_folder(str(tmp_path))
+        assert client.get("/api/settings").json()["face_model_options"]["locked"]
+        assert choose("buffalo_s").status_code == 409
+        assert choose("buffalo_l").status_code == 200
+        assert load_config(config_path).faces.model_name == "buffalo_l"

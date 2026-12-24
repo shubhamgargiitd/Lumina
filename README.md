@@ -16,8 +16,8 @@ This repository contains the application source, tests, dependency lockfiles and
 3. Run `npm run build:desktop -- -OutputName Lumina-V3.0.exe` to build a launcher for the current checkout. Keep it in this folder. Open it and choose **Add Folder** to index your own photos locally.
 
 ## Features
-- **Incremental Indexing (`backend/ingest.py`, `backend/db.py`):** SHA-256 deduplication skips unchanged files, safely ignores corrupt images/missing EXIF, and caches `300px` WebP thumbnails.
-- **People Clustering (`backend/pipelines/faces.py`):** `insightface` (`buffalo_s`) with `onnxruntime` (CUDA GPU when available, CPU fallback) + cosine `DBSCAN` clustering and cropped WebP face avatars.
+- **Incremental Indexing (`backend/ingest.py`, `backend/db.py`):** Quick rescans reuse unchanged file metadata. **Verify file integrity** reads every supported file and checks its SHA-256 digest. Lumina records unreadable images and caches 300-pixel WebP thumbnails.
+- **People Clustering (`backend/pipelines/faces.py`):** `insightface` (`buffalo_s` by default, optional `buffalo_l` for new catalogs) with `onnxruntime` (CUDA GPU when available, CPU fallback) + cosine `DBSCAN` clustering and cropped WebP face avatars.
 - **Trips & Locations (`backend/pipelines/locations.py`):** `DBSCAN` (`metric="haversine"`) on EXIF GPS coordinates, automatic split at >48h gaps, and offline naming via `reverse_geocoder`.
 - **Scenes & Categories (`backend/pipelines/scenes.py`):** Memory-safe batched `open_clip` (`ViT-B-32`) encoding, configurable zero-shot category prompts in `backend/config.yaml`, and unsupervised `HDBSCAN` visual theme discovery.
 - **Desktop UI (`frontend/`, `src-tauri/`):** Splash screen polling `/health`, native OS folder picker (`tauri-plugin-dialog`), `@tanstack/react-virtual` virtualized photo grid, full-res Lightbox with EXIF & face boxes, live SSE progress bar (`/events/progress`), and automatic backend process cleanup on exit (`tauri-plugin-shell`).
@@ -26,15 +26,15 @@ This repository contains the application source, tests, dependency lockfiles and
 
 For the standalone offline grouping engine, see [Precision-first photo grouping](docs/GROUPING.md).
 It writes a separate SQLite database and includes a [labeled accuracy benchmark](grouping_benchmark/README.md).
-The desktop gallery continues to use its existing pipeline.
+The desktop gallery uses the same grouping features with its own catalog, cache and manual corrections.
 
 ### Start from source on Windows
 
 Run `npm run dev` from the repository root. Before Tauri starts, the
 `predev` script checks the root CLI and frontend dependencies against their
 npm lockfiles. It runs `npm ci` for missing or mismatched installations and
-uses `uv sync` with Python 3.12 in `backend/.venv`. The first sync creates
-`backend/uv.lock`. Subsequent launches enforce that lock. An explicit
+uses `uv sync` with Python 3.12 in `backend/.venv`. The repository includes
+`backend/uv.lock`. The development setup enforces that lock. An explicit
 `GALLERY_DEV_BACKEND_URL` skips local Python setup.
 
 The first run requires registry access or populated package caches.
@@ -54,8 +54,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/restore.ps1
 ```
 
 The first run needs PyPI, the PyTorch CUDA 12.6 index, npm and any missing
-Cargo crates. It creates `backend/uv.lock` if absent. Review and commit that
-file after a successful restore. Later runs enforce it with `uv sync --locked`.
+Cargo crates. The restore enforces the checked-in Python lockfile with `uv sync --locked`.
 The project uses the GPU ONNX Runtime wheel for both GPU and CPU execution.
 Installing the CPU wheel alongside it can overwrite the same Python module.
 Both npm projects use `npm ci` and Cargo tests use `--locked`.
@@ -92,6 +91,13 @@ executable hashes and writes SHA256SUMS.txt next to the package. It uses the
 WiX 3.14.1 deployment libraries in Tauri's cache. Supply `-WixDir` to use
 another installed copy. Installation and uninstallation still require a
 separate test in a clean Windows profile.
+
+### Performance and face recognition
+
+See [the benchmark guide](docs/BENCHMARKS.md) for reproducible indexing, memory,
+paging and model comparisons. The [desktop guide](docs/DESKTOP.md) explains
+how to try the optional larger pack in a separate catalog. Keep all models,
+private images, labels and generated reports outside source control.
 
 ### Backend tests
 ```powershell

@@ -30,6 +30,7 @@ _JOB_COLUMNS: Tuple[str, ...] = (
     "job_id",
     "folder_id",
     "recluster_only",
+    "verify_hashes",
     "status",
     "stage",
     "completed_folders_json",
@@ -49,6 +50,7 @@ _SCHEMA_STATEMENTS: Tuple[str, ...] = (
         job_id                 TEXT PRIMARY KEY,
         folder_id              INTEGER,
         recluster_only         INTEGER NOT NULL DEFAULT 0,
+        verify_hashes          INTEGER NOT NULL DEFAULT 0,
         status                 TEXT NOT NULL CHECK(status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
         stage                  TEXT NOT NULL DEFAULT 'queued',
         completed_folders_json TEXT NOT NULL DEFAULT '[]',
@@ -68,6 +70,7 @@ _SCHEMA_STATEMENTS: Tuple[str, ...] = (
 )
 
 _COLUMN_MIGRATIONS: Dict[str, str] = {
+    "verify_hashes": "INTEGER NOT NULL DEFAULT 0",
     "completed_folders_json": "TEXT NOT NULL DEFAULT '[]'",
     "grouping_failed": "INTEGER NOT NULL DEFAULT 0",
     "attempt_count": "INTEGER NOT NULL DEFAULT 0",
@@ -99,6 +102,7 @@ class PersistedScanJob:
     recluster_only: bool
     status: str
     stage: str
+    verify_hashes: bool = False
     completed_folder_ids: Tuple[int, ...] = ()
     grouping_failed: bool = False
     attempt_count: int = 0
@@ -143,6 +147,7 @@ def _row_to_job(row: Any) -> PersistedScanJob:
         job_id=str(data["job_id"]),
         folder_id=int(raw_folder_id) if raw_folder_id is not None else None,
         recluster_only=bool(int(data.get("recluster_only") or 0)),
+        verify_hashes=bool(data.get("verify_hashes", 0)),
         status=str(data["status"]),
         stage=str(data.get("stage") or "queued"),
         completed_folder_ids=_parse_completed_folders(data.get("completed_folders_json")),
@@ -278,6 +283,7 @@ class JobRecoveryStore:
         job_id: str,
         folder_id: Optional[int] = None,
         recluster_only: bool = False,
+        verify_hashes: bool = False,
     ) -> PersistedScanJob:
         """Persist a newly queued scan job intent."""
         now = _utc_now_iso()
@@ -288,17 +294,18 @@ class JobRecoveryStore:
                 conn.execute(
                     """
                     INSERT INTO scan_jobs (
-                        job_id, folder_id, recluster_only, status, stage,
+                        job_id, folder_id, recluster_only, verify_hashes, status, stage,
                         completed_folders_json, grouping_failed, attempt_count,
                         error_code, created_at, updated_at, started_at, finished_at
-                    ) VALUES (?, ?, ?, 'queued', 'queued', '[]', 0, 0, NULL, ?, ?, NULL, NULL)
+                    ) VALUES (?, ?, ?, ?, 'queued', 'queued', '[]', 0, 0, NULL, ?, ?, NULL, NULL)
                     """,
-                    (job_id, folder_id, recluster_int, now, now),
+                    (job_id, folder_id, recluster_int, int(verify_hashes), now, now),
                 )
         return PersistedScanJob(
             job_id=job_id,
             folder_id=folder_id,
             recluster_only=recluster_only,
+            verify_hashes=verify_hashes,
             status="queued",
             stage="queued",
             created_at=now,
@@ -309,13 +316,14 @@ class JobRecoveryStore:
         self,
         folder_id: Optional[int] = None,
         recluster_only: bool = False,
+        verify_hashes: bool = False,
     ) -> Optional[PersistedScanJob]:
         """Only a fresh intent can cover a new scan of the entire folder."""
         row = self._fetch_one(
-            f"{_SELECT_JOB_SQL} WHERE status = 'queued' AND folder_id IS ? AND recluster_only = ? "
+            f"{_SELECT_JOB_SQL} WHERE status = 'queued' AND folder_id IS ? AND recluster_only = ? AND verify_hashes = ? "
             "AND stage = 'queued' "
             "ORDER BY created_at ASC, rowid ASC LIMIT 1",
-            (folder_id, 1 if recluster_only else 0),
+            (folder_id, int(recluster_only), int(verify_hashes)),
         )
         return _row_to_job(row) if row is not None else None
 
@@ -558,10 +566,10 @@ class JobRecoveryStore:
             ).fetchall()
             jobs = [_row_to_job(r) for r in rows]
 
-            seen_preingest_intents: set[Tuple[Optional[int], bool]] = set()
+            seen_preingest_intents: set[Tuple[Optional[int], bool, bool]] = set()
 
             for job in jobs:
-                intent = (job.folder_id, job.recluster_only)
+                intent = (job.folder_id, job.recluster_only, job.verify_hashes)
                 pre_ingest = job.stage in ("queued", "ingesting") and not job.completed_folder_ids
 
                 if job.job_id in excluded:
@@ -619,6 +627,7 @@ class JobRecoveryStore:
                         job_id=job.job_id,
                         folder_id=job.folder_id,
                         recluster_only=job.recluster_only,
+                        verify_hashes=job.verify_hashes,
                         status="queued",
                         stage=job.stage,
                         completed_folder_ids=job.completed_folder_ids,

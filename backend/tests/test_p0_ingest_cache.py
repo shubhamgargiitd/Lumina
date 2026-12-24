@@ -208,3 +208,37 @@ def test_shared_cache_store_lifecycle_on_app_state(tmp_path: Path) -> None:
         assert rebuild_resp.json()["cleared"] is True
 
     assert app.state.cache_store._conn is None
+
+
+def test_full_check_finds_same_size_same_time_edit_and_retries_corrupt_file(tmp_path: Path) -> None:
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    path = photos / "test.bmp"
+    Image.new("RGB", (16, 16), "red").save(path)
+    stamp = time.time() - 60
+    os.utime(path, (stamp, stamp))
+    original = path.stat()
+    (photos / "bad.jpg").write_bytes(b"unreadable")
+    db = Database(tmp_path / "gallery.db")
+    try:
+        folder = db.add_or_get_folder(str(photos))
+        args = (db, folder, tmp_path, AppConfig().ingestion)
+        assert ingest_folder(*args).errors == 1
+        Image.new("RGB", (16, 16), "blue").save(path)
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        assert path.stat().st_size == original.st_size
+        assert ingest_folder(*args).skipped_photos == 2
+        verified = ingest_folder(*args, verify_hashes=True)
+        assert (verified.changed_hashes, verified.new_photos, verified.errors) == (1, 1, 1)
+        row = db.get_folder_photo_index(folder["id"])[str(path.resolve())]
+        assert row["sha256"] == compute_sha256(path)
+    finally:
+        db.close()
+
+
+def test_index_benchmark_exercises_all_three_modes() -> None:
+    from scripts.benchmark_ingest import benchmark
+
+    results = benchmark(3)
+    assert [row["mode"] for row in results] == ["initial", "quick", "verify"]
+    assert all(row["files"] == 3 and row["peak_rss_mib"] > 0 for row in results)

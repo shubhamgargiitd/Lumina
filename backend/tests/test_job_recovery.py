@@ -645,3 +645,21 @@ def test_schema_creation_and_worker_work_with_test_doubles(tmp_path: Path) -> No
     wo_store.create_job("wo_1", folder_id=3, recluster_only=False)
     assert wo_store.get_job("wo_1").folder_id == 3
     write_only_conn.close()
+
+
+def test_full_verification_recovers_separately_from_quick_scan(tmp_path: Path) -> None:
+    db = Database(tmp_path / "gallery.db")
+    try:
+        folder_id = db.add_or_get_folder(str(tmp_path))["id"]
+        store = JobRecoveryStore(db)
+        store.create_job("verify", folder_id, verify_hashes=True)
+        assert store.find_queued_job(folder_id) is None
+        assert store.find_queued_job(folder_id, verify_hashes=True).job_id == "verify"
+        store.mark_running("verify")
+        store.update_stage("verify", "ingesting")
+        store.create_job("quick", folder_id)
+        recovered = JobRecoveryStore(db).recover_pending_jobs()
+        jobs = [BackgroundWorker._job_from_persisted(row) for row in recovered]
+        assert [(j.job_id, j.verify_hashes) for j in jobs] == [("verify", True), ("quick", False)]
+    finally:
+        db.close()

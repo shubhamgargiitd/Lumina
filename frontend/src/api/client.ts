@@ -776,7 +776,7 @@ export async function updateSettings(
 ): Promise<SettingsPayload> {
   return apiJson<SettingsPayload>(baseUrl, "/api/settings", {
     method: "PATCH",
-    body: JSON.stringify(patch),
+    body: JSON.stringify({ ...patch, face_model_options: undefined }),
   });
 }
 

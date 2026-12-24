@@ -30,7 +30,7 @@ function fixtures() {
   let rejected = false;
   const face = {id:9, photo_id:1, bbox_x1:0.1,bbox_y1:0.1,bbox_x2:0.5,bbox_y2:0.5, person_cluster_id:1,person_name:"Sam"};
   const health = {status:"ok",db_ready:true,device_name:"GPU fixture",gpu_available:true};
-  let settings = {watcher_enabled:false,prefer_gpu:true,faces:{det_thresh:.5,dbscan_eps:.4,dbscan_min_samples:2},scenes:{batch_size_gpu:48,zero_shot_threshold:.23,hdbscan_min_cluster_size:5},locations:{dbscan_eps_km:5,trip_gap_hours:48}};
+  let settings = {face_model_options:{locked:false,installed:["buffalo_s","buffalo_l"]},watcher_enabled:false,prefer_gpu:true,faces:{model_name:"buffalo_s",det_thresh:.5,dbscan_eps:.4,dbscan_min_samples:2},scenes:{batch_size_gpu:48,zero_shot_threshold:.23,hdbscan_min_cluster_size:5},locations:{dbscan_eps_km:5,trip_gap_hours:48}};
   w.fetch = async (url, init={}) => {
     const u = new URL(url, location.href), p = u.pathname, method = init.method || "GET";
     w.audit.calls.push(method+" "+p);
@@ -59,6 +59,10 @@ function fixtures() {
       const {photo_ids,present}=JSON.parse(init.body);
       const changed_ids=photo_ids.filter(i=>!!photos[i-1].favorite!==present);
       changed_ids.forEach(i=>photos[i-1].favorite=present); data={changed_ids};
+    }
+    else if (p === "/api/folders/1/rescan" && method === "POST") {
+      (w.audit.rescans ??= []).push(u.search);
+      data = {job_id:"rescan-1"};
     }
     else if (p === "/api/folders") data = {items:[{id:1,path:"C:/Samples/Weekend",status:"ready",photo_count:250}]};
     else if (p === "/api/trips") data = {items:[]};
@@ -99,7 +103,11 @@ function fixtures() {
     } else if (p === "/api/backups") {
       data={count:1,latest:"example.sqlite",latest_ms:1760000000000,warning:null};
     } else if (p === "/api/settings") {
-      if (method === "PATCH") settings=JSON.parse(init.body);
+      if (method === "PATCH") {
+        const body=JSON.parse(init.body);
+        if(body.face_model_options || body.faces.model_name !== "buffalo_l") throw Error("Invalid face model patch");
+        settings={...settings,...body};
+      }
       data=settings;
     } else if (p === "/api/people/1/faces") data={person_id:1,faces:[face]};
     else if (p === "/api/people/1/avatar") data=people[0];
@@ -157,6 +165,16 @@ async function check() {
   const columns=()=>row() && w.getComputedStyle(row()).gridTemplateColumns.split(" ").length;
   await until(()=>columns()>=4,"wide grid");
   if (calls()!==1) throw Error("Expected one initial gallery page, got "+calls());
+  await title("Verify file integrity");
+  await until(()=>text().includes("SHA-256"),"verify confirmation");
+  await click("Cancel");
+  if(w.audit.rescans?.length) throw Error("Verification started on cancel");
+  await title("Rescan folder");
+  await until(()=>w.audit.rescans?.length===1,"quick rescan");
+  await title("Verify file integrity");
+  await click("Verify files");
+  await until(()=>w.audit.rescans.length===2 && !q("dialog"),"full verification");
+  if(w.audit.rescans.join(",")!==",?verify_hashes=true") throw Error("Wrong rescan mode");
   await title("Remove folder from library");
   await until(()=>text().includes("Original files stay on disk"),"remove folder confirmation");
   await click("Cancel");
@@ -412,6 +430,9 @@ async function check() {
   await until(()=>columns()===3 && row().parentElement.parentElement.clientWidth<700,"expanded rail");
   w.audit.catalogSize=0;
   await click("Settings & Hardware");
+  const models=await until(()=>q('select[aria-describedby="model-help"]'),"face model selection");
+  models.value="buffalo_l";
+  models.dispatchEvent(new w.Event("change",{bubbles:true}));
   await click("Back up now");
   await until(()=>text().includes("Catalog backup verified."),"backup");
   await until(()=>text().includes("Persistent Derived Caches"),"cache panel");

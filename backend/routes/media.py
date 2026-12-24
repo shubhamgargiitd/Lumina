@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from PIL import Image, ImageOps
 
-from backend.services.people_ops import get_or_create_face_crop
+from backend.services.face_crops import get_or_create_face_crop
 
 logger = logging.getLogger(__name__)
 

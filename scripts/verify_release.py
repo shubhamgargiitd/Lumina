@@ -31,7 +31,7 @@ def prepare(device, work, release, *, workspace=False):
     (work / "config.yaml").write_text(config, encoding="utf-8")
 
 
-def verify(device, work, release, *, models=None, restart=False, workspace=False):
+def verify(device, work, release, *, models=None, restart=False, workspace=False, face_model="buffalo_s"):
     images = work / "images"
     models = models or (ROOT / "data/models" if workspace else release / "models")
     weights = ROOT / "data/grouping/weights" if workspace else models / "grouping/weights"
@@ -80,7 +80,10 @@ def verify(device, work, release, *, models=None, restart=False, workspace=False
             assert health["version"] == "3.0.0", health
             if restart:
                 saved = json.loads((work / "expected.json").read_text())
-                assert json.loads(request("/api/settings"))["scenes"]["batch_size_gpu"] == saved["batch"]
+                settings = json.loads(request("/api/settings"))
+                assert settings["scenes"]["batch_size_gpu"] == saved["batch"]
+                assert settings["faces"]["model_name"] == face_model
+                assert settings["face_model_options"]["locked"]
                 rows = json.loads(request("/api/photos"))
                 assert rows["total"] == 3 and sorted(p["id"] for p in rows["items"]) == saved["ids"]
                 picks = json.loads(request(f"/api/photos?favorite=true&album_id={saved['album_id']}"))
@@ -99,6 +102,8 @@ def verify(device, work, release, *, models=None, restart=False, workspace=False
                     ["node", "--experimental-strip-types", "frontend/tests/api-contract.mjs", "--packaged"],
                     cwd=ROOT, input=request("/openapi.json"), check=True, timeout=60,
                 )
+            selected = json.loads(request("/api/settings", {"faces": {"model_name": face_model}}, "PATCH"))
+            assert selected["faces"]["model_name"] == face_model
             request("/api/folders", {"path": str(images), "trigger_scan": True})
             deadline = time.monotonic() + 480
             while time.monotonic() < deadline:
@@ -162,6 +167,7 @@ if __name__ == "__main__":
     parser.add_argument("--workspace", action="store_true", help="Use this Python environment and local weights")
     parser.add_argument("--release", type=Path, default=RELEASE)
     parser.add_argument("--models", type=Path, help="Separate staged weights directory before Tauri bundling")
+    parser.add_argument("--face-model", choices=("buffalo_s", "buffalo_l"), default="buffalo_s")
     parser.add_argument("--device", choices=("cpu", "cuda", "both"), default="both")
     args = parser.parse_args()
     build = ROOT / "backend/build"
@@ -172,5 +178,5 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory(dir=build) as directory:
             work = Path(directory)
             prepare(mode, work, release, workspace=args.workspace)
-            verify(mode, work, release, models=models, workspace=args.workspace)
-            verify(mode, work, release, models=models, restart=True, workspace=args.workspace)
+            verify(mode, work, release, models=models, workspace=args.workspace, face_model=args.face_model)
+            verify(mode, work, release, models=models, restart=True, workspace=args.workspace, face_model=args.face_model)

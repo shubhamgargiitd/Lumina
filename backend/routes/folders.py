@@ -36,7 +36,8 @@ def add_folder(payload: FolderCreateRequest, request: Request) -> FolderCreateRe
         )
     db = request.app.state.db
     worker = request.app.state.worker
-    folder = db.add_or_get_folder(str(folder_path))
+    with request.app.state.settings_lock:
+        folder = db.add_or_get_folder(str(folder_path))
     worker.sync_watcher()
     job_id = (
         worker.enqueue_scan(folder_id=int(folder["id"]))

@@ -182,6 +182,7 @@ class BackgroundWorker:
             job_id=persisted.job_id,
             folder_id=persisted.folder_id,
             recluster_only=persisted.recluster_only,
+            verify_hashes=persisted.verify_hashes,
             resume_stage=persisted.stage,
             completed_folder_ids=persisted.completed_folder_ids,
             grouping_failed=persisted.grouping_failed,
@@ -287,12 +288,8 @@ class BackgroundWorker:
                 ):
                     return existing.job_id
 
-            persisted = (
-                None
-                if verify_hashes
-                else self._job_store.find_queued_job(
-                    folder_id=folder_id, recluster_only=recluster_only
-                )
+            persisted = self._job_store.find_queued_job(
+                folder_id=folder_id, recluster_only=recluster_only, verify_hashes=verify_hashes
             )
             if persisted is not None and persisted.job_id != self._active_job_id:
                 job = self._job_from_persisted(persisted)
@@ -307,7 +304,7 @@ class BackgroundWorker:
             else:
                 job_id = f"job_{uuid.uuid4().hex[:10]}"
                 self._job_store.create_job(
-                    job_id, folder_id=folder_id, recluster_only=recluster_only
+                    job_id, folder_id=folder_id, recluster_only=recluster_only, verify_hashes=verify_hashes
                 )
                 job = ScanJob(
                     job_id=job_id,
@@ -328,7 +325,7 @@ class BackgroundWorker:
                 job_id,
                 state="running",
                 stage="scanning",
-                message="Queued indexing job...",
+                message="Queued full SHA-256 verification" if verify_hashes else "Queued indexing job...",
                 current=0,
                 total=1,
                 stats=ProgressStats(),
@@ -449,6 +446,7 @@ class BackgroundWorker:
                 logger.warning("Job start callback failed (%s)", type(exc).__name__)
 
         stats = ProgressStats()
+        changed_hashes = 0
         offline_folder_count = 0
         target_folder: Optional[dict] = None
         if job.folder_id is not None and callable(getattr(self.db, "get_folder", None)):
@@ -535,7 +533,7 @@ class BackgroundWorker:
                         job.job_id,
                         state="running",
                         stage="ingesting",
-                        message=msg,
+                        message=f"SHA-256 | {msg}" if job.verify_hashes else msg,
                         current=cur,
                         total=max(tot, 1),
                         stats=cur_stats,
@@ -558,6 +556,7 @@ class BackgroundWorker:
                     stats.skipped_photos += summary.skipped_photos
                     stats.removed_photos += summary.removed_photos
                     stats.errors += summary.errors
+                    changed_hashes += summary.changed_hashes
                     completed_folders.add(folder_id)
                     self._job_store.mark_folder_completed(job.job_id, folder_id)
                 except FolderOfflineError as exc:
@@ -774,7 +773,10 @@ class BackgroundWorker:
             state="error" if grouping_failed else "complete",
             stage="error" if grouping_failed else "complete",
             message=(
-                f"Done — {stats.new_photos} added, {stats.skipped_photos} unchanged"
+                f"SHA-256 check: {changed_hashes} changed, {stats.skipped_photos} unchanged, "
+                f"{stats.removed_photos} removed, {stats.errors} errors"
+                if job.verify_hashes and stage_should_run(resume_stage, "ingesting") and not job.completed_folder_ids
+                else f"Done — {stats.new_photos} added, {stats.skipped_photos} unchanged"
             )
             + note,
             current=1,

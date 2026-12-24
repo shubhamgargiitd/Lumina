@@ -75,7 +75,7 @@ globalThis.fetch = async (url, init) => {
 const cases = {
   fetchBackups:[],createBackup:[],fetchLibrary:[],createAlbum:['Travel',[2]],renameAlbum:[1,'Trip'],
   deleteAlbum:[1],changeAlbumPhotos:[1,[1,2],true],changeFavorites:[[2],false],
-  fetchHealth:[],fetchStats:[],fetchFolders:[],addFolder:["synthetic",false],rescanFolder:[1],deleteFolder:[1],
+  fetchHealth:[],fetchStats:[],fetchFolders:[],addFolder:["synthetic",false],rescanFolder:[1,true],deleteFolder:[1],
   fetchPhotos:[{offset:0,limit:120,search:"sky",filter,sort:"date_desc",grouped:true,stackId:"123"}],fetchPhotoDetail:[1],
   editStack:["123",{cover:2}],
   fetchStackDetails:["123"],
@@ -98,7 +98,7 @@ const cases = {
   restoreDismissedUnassignedFaces:[1],
   fetchFaceRejections:[1],
   deleteFaceRejection:[1,5],
-  fetchSettings:[],updateSettings:[{scenes:{batch_size_gpu:12}}],triggerRecluster:[],
+  fetchSettings:[],updateSettings:[{faces:{model_name:"buffalo_l"},scenes:{batch_size_gpu:12}}],triggerRecluster:[],
   fetchCacheStats:[],rebuildCaches:[true],
   establishBackendSession:[],
   searchPhotos:[{filter:{...filter,similar_to:1},offset:0,limit:120}],fetchDuplicates:[.96,10]

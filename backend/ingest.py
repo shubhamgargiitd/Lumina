@@ -41,6 +41,7 @@ class IngestSummary:
     skipped_photos: int = 0
     removed_photos: int = 0
     errors: int = 0
+    changed_hashes: int = 0
 
 
 class FolderOfflineError(FileNotFoundError):
@@ -301,6 +302,7 @@ def _process_image_for_ingest(
     if (
         existing is not None
         and existing["sha256"] == sha256
+        and not (verify_hashes and existing["ingest_status"] == "error")
         and _existing_entry_valid(existing, thumbs_root)
     ):
         return ("skipped", None, path.name)
@@ -480,6 +482,10 @@ def ingest_folder(
                 for future in done:
                     status, payload, file_name = future.result()
                     idx += 1
+                    if verify_hashes and payload is not None:
+                        previous = existing_index.get(payload["file_path"])
+                        if previous and previous["sha256"] != payload["sha256"]:
+                            summary.changed_hashes += 1
                     if status == "read_error":
                         summary.errors += 1
                         msg = f"Skipped unreadable file {file_name}"

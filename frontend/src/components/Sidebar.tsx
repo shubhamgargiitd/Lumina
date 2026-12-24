@@ -1,7 +1,7 @@
 import { useState } from "react";
 import {
   Album as AlbumIcon, Aperture, ChevronDown, Copy, Cpu, Folder, FolderPlus, Heart,
-  Images, Layers, MapPin, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Settings, Trash2, Users,
+  Images, Layers, MapPin, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Settings, ShieldCheck, Trash2, Users,
 } from "lucide-react";
 import type { Album, FolderItem, HealthResponse, Library, NavTab, PhotoFilter, StatsResponse } from "../api/types";
 import { AlbumCover } from "./LibraryDialogs";
@@ -18,6 +18,7 @@ interface SidebarProps {
   folders: FolderItem[];
   onAddFolder: () => void;
   onRescanFolder: (folderId: number) => void;
+  onVerifyFolder: (folder: FolderItem) => void;
   onDeleteFolder: (folder: FolderItem) => void;
   onCreateAlbum: () => void;
   onSelectAlbum: (album: Album) => void;
@@ -26,7 +27,7 @@ interface SidebarProps {
 
 export function Sidebar({
   baseUrl, activeTab, scope, onSelectTab, stats, health, library, folders,
-  onAddFolder, onRescanFolder, onDeleteFolder, onCreateAlbum, onSelectAlbum, onOpenSettings,
+  onAddFolder, onRescanFolder, onVerifyFolder, onDeleteFolder, onCreateAlbum, onSelectAlbum, onOpenSettings,
 }: SidebarProps) {
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("lumina.sidebar") === "collapsed");
   const [albumsOpen, setAlbumsOpen] = useState(true);
@@ -110,6 +111,8 @@ export function Sidebar({
               </button>
               <div className="folder-actions">
                 <button type="button" className="icon-btn" title="Rescan folder" onClick={() => onRescanFolder(folder.id)}><RefreshCw size={14}/></button>
+                <button type="button" className="icon-btn" title="Verify file integrity" aria-label="Verify file integrity"
+                  onClick={() => onVerifyFolder(folder)}><ShieldCheck size={15}/></button>
                 <button type="button" className="icon-btn destructive" title="Remove folder from library" onClick={() => onDeleteFolder(folder)}><Trash2 size={14}/></button>
               </div>
             </div>

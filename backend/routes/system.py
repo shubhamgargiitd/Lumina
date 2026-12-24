@@ -5,7 +5,7 @@ import hmac
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 
 import yaml
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -42,6 +42,7 @@ class PatchModel(BaseModel):
 
 
 class FaceSettings(PatchModel):
+    model_name: Literal["buffalo_s", "buffalo_l"] | None = None
     det_thresh: float | None = Field(None, ge=0, le=1)
     dbscan_eps: float | None = Field(None, gt=0, le=2)
     dbscan_min_samples: int | None = Field(None, ge=1)
@@ -66,11 +67,25 @@ class SettingsPatch(PatchModel):
     locations: LocationSettings | None = None
 
 
-def _serialize_settings(config: Any) -> Dict[str, Any]:
+def _model_locked(state: Any) -> bool:
+    # Changing models on an indexed catalog would replace face IDs and break manual edits.
+    return bool(state.worker.active_job_id or state.db.get_conn().execute(
+        "SELECT EXISTS(SELECT 1 FROM folders) OR EXISTS(SELECT 1 FROM photos)"
+    ).fetchone()[0])
+
+
+def _serialize_settings(config: Any, state: Any) -> Dict[str, Any]:
+    root = state.worker.models_dir / "insightface" / "models"
     return {
+        "face_model_options": {
+            "locked": _model_locked(state),
+            "installed": [name for name in ("buffalo_s", "buffalo_l")
+                          if any((root / name).glob("*.onnx"))],
+        },
         "watcher_enabled": bool(config.ingestion.watcher_enabled),
         "prefer_gpu": bool(config.hardware.prefer_gpu),
         "faces": {
+            "model_name": config.faces.model_name,
             "det_thresh": config.faces.det_thresh,
             "dbscan_eps": config.faces.dbscan_eps,
             "dbscan_min_samples": config.faces.dbscan_min_samples,
@@ -194,7 +209,7 @@ def build_progress_stream(
 @router.get("/api/settings")
 def get_settings(request: Request) -> Dict[str, Any]:
     with request.app.state.settings_lock:
-        return _serialize_settings(request.app.state.config)
+        return _serialize_settings(request.app.state.config, request.app.state)
 
 
 @router.patch("/api/settings")
@@ -214,6 +229,15 @@ def patch_settings(payload: SettingsPatch, request: Request) -> Dict[str, Any]:
             if patch is not None:
                 for key, value in patch.model_dump(exclude_none=True).items():
                     setattr(getattr(candidate, group), key, value)
+
+        if candidate.faces.model_name != config.faces.model_name:
+            if _model_locked(request.app.state):
+                raise HTTPException(409, "Choose the face model in an empty catalog before adding folders.")
+            from backend.pipelines.face_adapter import inspect_face_model_dir
+
+            pack = worker.models_dir / "insightface" / "models" / candidate.faces.model_name
+            if not inspect_face_model_dir(pack).usable:
+                raise HTTPException(422, "The selected local face model is missing or invalid.")
 
         temp_path = None
         try:
@@ -257,7 +281,7 @@ def patch_settings(payload: SettingsPatch, request: Request) -> Dict[str, Any]:
         suggestion_cache = getattr(request.app.state, "suggestion_cache", None)
         if suggestion_cache is not None:
             suggestion_cache.invalidate()
-        return _serialize_settings(config)
+        return _serialize_settings(config, request.app.state)
 
 
 @router.get("/api/cache/stats")

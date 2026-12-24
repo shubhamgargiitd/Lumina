@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Album as AlbumIcon, ArrowLeft, Check, FolderMinus, Loader2, Plus, Search, Trash2, X } from "lucide-react";
+import { Album as AlbumIcon, ArrowLeft, Check, FolderMinus, Loader2, Plus, Search, ShieldCheck, Trash2, X } from "lucide-react";
 import type { Album, FolderItem } from "../api/types";
 import type { AlbumDialogState } from "../hooks/useLibrary";
 import { folderName, photoCount } from "./libraryUtils";
@@ -107,6 +107,28 @@ export function RemoveFolderDialog({ folder, busy, onClose, onConfirm }: {
     <div className="mt-6 flex justify-end gap-2">
       <button type="button" className="surface-btn" disabled={busy} onClick={onClose}>Cancel</button>
       <button type="button" className="danger-btn" disabled={busy} onClick={onConfirm}><FolderMinus size={16}/> Remove folder</button>
+    </div>
+  </Dialog>;
+}
+
+export function VerifyFolderDialog({ folder, busy, onClose, onConfirm }: {
+  folder: FolderItem; busy: boolean; onClose: () => void; onConfirm: () => void;
+}) {
+  return <Dialog title="Verify file integrity?" busy={busy} onClose={onClose}>
+    <p className="text-sm leading-relaxed text-zinc-300">
+      Lumina will read every supported image in <strong className="break-all">{folderName(folder.path)}</strong> and
+      compare its SHA-256 hash with the catalog, even when its size and date look unchanged.
+    </p>
+    <p className="my-4 break-all rounded-lg bg-black/20 p-3 text-xs text-zinc-400">{folder.path}</p>
+    <p className="text-sm leading-relaxed text-zinc-400">
+      This takes longer than a quick rescan. New and changed files are indexed and missing entries are removed
+      from the catalog. Original files stay on disk.
+    </p>
+    <div className="mt-6 flex justify-end gap-2">
+      <button type="button" className="surface-btn" disabled={busy} onClick={onClose}>Cancel</button>
+      <button type="button" className="primary-btn" disabled={busy} onClick={onConfirm}>
+        <ShieldCheck size={16}/> {busy ? "Queuing..." : "Verify files"}
+      </button>
     </div>
   </Dialog>;
 }

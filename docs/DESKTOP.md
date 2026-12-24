@@ -42,6 +42,12 @@ Close any running Lumina windows. In PowerShell at the project root, run the fol
 
 Normal launches use the shared desktop catalog. A full rollback requires matching prior backend code, dependencies and catalog backup.
 
+## Verify file integrity
+
+Hover over a folder in the sidebar or focus its row with the keyboard. Use the circular arrow for a quick rescan. Use the shield **Verify file integrity** and confirm **Verify files** to recompute SHA-256 for every supported image, including those with unchanged size and modification time.
+
+The full check compares each digest with the previous catalog entry, retries previously unreadable images, updates the index and removes entries for missing files. A disconnected folder keeps its index. The progress bar reports changes and errors. Verification cannot distinguish intentional edits from corruption or repair originals. Keep an independent backup. An interrupted check keeps its verification mode on restart.
+
 ## Working with stacks
 
 - **Add Folder** starts a scan. The folder’s rescan button checks for changes. Enable the watcher in Settings to scan automatically while Lumina is open.
@@ -50,7 +56,7 @@ Normal launches use the shared desktop catalog. A full rollback requires matchin
 - **Best-shot cover & eye state (V2.4):** Automatic cover selection combines local edge sharpness, quiet-region noise stability, highlight/shadow exposure balance, resolution, and (when 106-point face landmarks are sufficiently clear) local eye openness (`eye_openness` / `eye_state`). Click **Compare covers** inside a stack to view factor scores, **Pin** a photo as cover (preserved across scans), or **Reset pin** to restore automatic selection. Low-resolution, heavily dark, or occluded faces safely fall back to `unknown` rather than guessing closed eyes.
 - **Set cover** pins a photo. **Ungroup** shows the members individually. Click a **Regroup** badge and confirm with **Regroup** to collapse them again. These choices are stored for that set of files. If members change, Lumina may create a different stack.
 - Turn **Grouped** off for a flat view. Searches, dates, people, categories and trips show individual matches. Folder views group within the folder. A cover or ungrouping change applies to the stack across the library.
-- The older **Duplicates** tab suggests candidates using a separate method. It does not control the stacks in All Photos.
+- **Duplicates** lists exact copies and near duplicates from the same stack records used by All Photos. Accepting or dismissing an uncertain pair updates the shared review queue.
 
 ## Reuniting fragmented People profiles (V2)
 
@@ -63,6 +69,22 @@ Normal launches use the shared desktop catalog. A full rollback requires matchin
 
 - **Find missing photos / Unassigned Faces (V2.1):** Click **Find missing photos** on a person card or **Unassigned Faces** in the **People** toolbar to inspect detected faces that DBSCAN left ungrouped. Switch between centroid and opt-in multi-exemplar ranking or **Browse all**, inspect the full-photo bbox overlay, assign confirmed faces cleanly, **Reject** wrong suggestions, **Later** snooze candidates, or **Undo Assignment**.
 - **Local face models (V2.2):** `buffalo_s` (`9120def6e188`, 512-d) remains the offline default. Embeddings stored in different `(model, fingerprint, preprocessing, dim)` spaces are strictly isolated so incompatible vectors never mix. Larger packs (e.g. `buffalo_l`) can be validated and imported offline via `backend.pipelines.face_adapter`.
+
+### Try the larger face model
+
+The workspace supports an optional local `buffalo_l` pack. Download the archive from the [InsightFace release](https://github.com/deepinsight/insightface/releases/tag/v0.7) if needed. Review the [model terms](https://github.com/deepinsight/insightface/tree/master/model_zoo) before use. The application never downloads the weights automatically. Import an existing archive once from the repository root.
+
+```powershell
+& .\backend\.venv\Scripts\python.exe -m backend.pipelines.face_adapter import --source "$env:USERPROFILE\Downloads\buffalo_l.zip" --name buffalo_l
+```
+
+Close Lumina, then run the following in PowerShell to start a separate persistent catalog for comparison. Reuse the command to reopen it. Double-click the usual executable to return to the original catalog.
+
+```powershell
+& .\scripts\open_model_catalog.ps1
+```
+
+Before adding any folders, open **Settings & Hardware**, select **buffalo_l (large)** and save. Choose **Add Folder** to index files in place. Both catalogs reference the same originals and maintain separate thumbnails, face profiles and manual corrections. Model selection locks once folders are added, protecting existing People edits. For the default small pack, continue using the original catalog. The current standalone packaging script includes only the small pack.
 
 ## Local data and limitations
 

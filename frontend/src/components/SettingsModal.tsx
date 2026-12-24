@@ -13,6 +13,8 @@ import {
 } from "../api/client";
 import type { CacheStatsResponse, HealthResponse, SettingsPayload } from "../api/types";
 
+import { FaceModelPicker } from "./FaceModelPicker";
+
 interface SettingsModalProps {
   baseUrl: string;
   health: HealthResponse | null;
@@ -254,6 +256,9 @@ export function SettingsModal({
                   />
                 </label>
               </div>
+
+              <FaceModelPicker settings={settings} saving={saving}
+                onChange={model_name => setSettings({ ...settings, faces: { ...settings.faces, model_name } })}/>
 
               {/* Thresholds */}
               <div className="grid grid-cols-2 gap-3 rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-3.5">

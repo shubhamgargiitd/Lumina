@@ -592,10 +592,14 @@ export interface PersonFacesResponse {
   faces: PersonFaceItem[];
 }
 
+export type FaceModel = "buffalo_s" | "buffalo_l";
+
 export interface SettingsPayload {
+  face_model_options?: { locked: boolean; installed: FaceModel[] };
   watcher_enabled: boolean;
   prefer_gpu: boolean;
   faces: {
+    model_name: FaceModel;
     det_thresh: number;
     dbscan_eps: number;
     dbscan_min_samples: number;

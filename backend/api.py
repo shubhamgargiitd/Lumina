@@ -109,6 +109,13 @@ def create_app(
     if catalog.is_file() and catalog.stat().st_size:
         save_snapshot("auto")
     db = Database(catalog)
+    # Restored snapshots contain face provenance but do not include config.yaml.
+    if not cfg_path.exists():
+        model = db.get_conn().execute(
+            "SELECT DISTINCT COALESCE(embedding_model, 'buffalo_s') FROM faces LIMIT 2"
+        ).fetchall()
+        if len(model) == 1 and model[0][0] == "buffalo_l":
+            config.faces.model_name = "buffalo_l"
     cache_store = PersistentCacheStore(data_dir)
     broadcaster = ProgressBroadcaster()
     clip_model_cache: Dict[str, Any] = {}
