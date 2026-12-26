@@ -31,7 +31,8 @@ def prepare(device, work, release, *, workspace=False):
     (work / "config.yaml").write_text(config, encoding="utf-8")
 
 
-def verify(device, work, release, *, models=None, restart=False, workspace=False, face_model="buffalo_s"):
+def verify(device, work, release, *, models=None, restart=False, workspace=False, face_model="buffalo_s",
+           without_faces=False):
     images = work / "images"
     models = models or (ROOT / "data/models" if workspace else release / "models")
     weights = ROOT / "data/grouping/weights" if workspace else models / "grouping/weights"
@@ -112,8 +113,13 @@ def verify(device, work, release, *, models=None, restart=False, workspace=False
                     break
             else:
                 raise RuntimeError("Indexing did not finish")
-            faces = next(line for line in output().splitlines() if "Face detection stage finished" in line)
-            assert faces.count(provider) == 5 and re.search(r"faces=[1-9]", faces), faces
+            if without_faces:
+                assert face_model not in selected["face_model_options"]["installed"]
+                assert "Skipping People" in output()
+                faces = "People skipped"
+            else:
+                faces = next(line for line in output().splitlines() if "Face detection stage finished" in line)
+                assert faces.count(provider) == 5 and re.search(r"faces=[1-9]", faces), faces
             people = json.loads(request("/api/people"))
             review = json.loads(request("/api/people/review-pairs?minimum=1"))
             assert review["membership_version"] == people["membership_version"]
@@ -168,6 +174,7 @@ if __name__ == "__main__":
     parser.add_argument("--release", type=Path, default=RELEASE)
     parser.add_argument("--models", type=Path, help="Separate staged weights directory before Tauri bundling")
     parser.add_argument("--face-model", choices=("buffalo_s", "buffalo_l"), default="buffalo_s")
+    parser.add_argument("--without-faces", action="store_true", help="Test a standard install without InsightFace weights")
     parser.add_argument("--device", choices=("cpu", "cuda", "both"), default="both")
     args = parser.parse_args()
     build = ROOT / "backend/build"
@@ -178,5 +185,12 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory(dir=build) as directory:
             work = Path(directory)
             prepare(mode, work, release, workspace=args.workspace)
-            verify(mode, work, release, models=models, workspace=args.workspace, face_model=args.face_model)
-            verify(mode, work, release, models=models, restart=True, workspace=args.workspace, face_model=args.face_model)
+            if args.without_faces:
+                source = models or (ROOT / "data/models" if args.workspace else release / "models")
+                models_for_test = work / "models"
+                shutil.copytree(source / "open_clip", models_for_test / "open_clip")
+            else:
+                models_for_test = models
+            for restart in (False, True):
+                verify(mode, work, release, models=models_for_test, restart=restart,
+                       workspace=args.workspace, face_model=args.face_model, without_faces=args.without_faces)

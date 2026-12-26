@@ -168,10 +168,11 @@ fn spawn_backend(app: &tauri::AppHandle) -> Result<BackendProcess, String> {
     let port_str = port.to_string();
 
     let workspace = if cfg!(feature = "workspace-gallery") {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_owned();
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let root = exe.parent().ok_or("Cannot locate Lumina's folder")?.to_owned();
         let python = root.join("backend/.venv/Scripts/python.exe");
-        if !python.is_file() {
-            return Err("Lumina needs its workspace Python environment".to_owned());
+        if !python.is_file() || !root.join("backend/main.py").is_file() {
+            return Err("Extract the full Lumina folder and run Setup.cmd first.".to_owned());
         }
         Some((root, python))
     } else {
@@ -194,6 +195,8 @@ fn spawn_backend(app: &tauri::AppHandle) -> Result<BackendProcess, String> {
                 .env("GALLERY_GROUPING_WEIGHTS", repo_root.join("data/grouping/weights"));
         }
         command
+            .env("HF_HUB_OFFLINE", "1")
+            .env("NO_ALBUMENTATIONS_UPDATE", "1")
             .env("LUMINA_SESSION_TOKEN", &token)
             .args([
                 "-m",

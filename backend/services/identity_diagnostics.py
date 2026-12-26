@@ -31,7 +31,7 @@ class ReadOnlyDatabase:
         self.db_path = Path(db_path).resolve()
         if not self.db_path.is_file():
             raise FileNotFoundError(f"Database file not found: {self.db_path}")
-        uri = f"file:{self.db_path.as_posix()}?mode=ro"
+        uri = self.db_path.as_uri() + "?mode=ro"
         self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA query_only = ON;")

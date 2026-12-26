@@ -23,7 +23,7 @@ def main():
     assert "onnxruntime" not in packages and "onnxruntime-gpu" in packages
     print("device =", torch.cuda.get_device_name(0))
     models = Path(os.environ.get("GALLERY_MODELS_DIR", Path(__file__).resolve().parents[1] / "data" / "models"))
-    faces = _load_face_analyzer(FacesConfig(), models, True)
+    faces, _ = _load_face_analyzer(FacesConfig(), models, True)
     providers = {k: m.session.get_providers() for k, m in faces.models.items()}
     print("InsightFace session.get_providers() =", providers)
     assert len(providers) == 5 and all(p[0] == "CUDAExecutionProvider" for p in providers.values())

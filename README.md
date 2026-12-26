@@ -1,110 +1,87 @@
 # Lumina Photo Gallery
 
-Local, offline desktop photo gallery application built with **Tauri v2**, **React + TypeScript + Tailwind CSS**, and a **Python FastAPI + SQLite (WAL)** AI indexing backend.
+Browse, search and organize photos on **Windows x64**. Lumina indexes folders in place, stores its catalog locally and runs offline after setup. Try searching for “beach at sunset”, finding similar shots or comparing the sharpest photos in a stack.
 
-For the existing Windows workspace, open **Lumina-V3.0.exe**. See [the desktop guide](docs/DESKTOP.md) for People suggestions, visibility settings, album and favorite workflows, comparison, visual search, viewer shortcuts, backups and standalone packaging.
+**[Download Lumina for Windows](https://github.com/shubhamgargiitd/Lumina/releases/latest/download/Lumina-Windows-x64.zip)** · [Release notes and checksum](https://github.com/shubhamgargiitd/Lumina/releases/latest) · [Desktop guide](docs/DESKTOP.md)
+
+## Install and open
+
+1. Download **Lumina-Windows-x64.zip** under Releases. GitHub’s **Source code** archives are for developers and omit the executable.
+2. Right-click the ZIP, choose **Extract All** and pick a short, writable location outside cloud sync. Keep the extracted folder together.
+3. Double-click **Setup.cmd** inside the folder containing **Lumina.exe**. Leave the window open until it reports success. First setup needs internet access and several GB of downloads.
+4. Open **Lumina.exe**. Choose **Add Folder**, select a small folder of photos and wait for indexing. Once previews appear, try **Grouped**, **Find similar** and the heart button. On later visits just open **Lumina.exe**.
+
+Use a 64-bit Intel or AMD Windows PC. Allow **15 GB of free space** for setup and additional room for thumbnails and backups. An NVIDIA GPU is optional. CPU indexing can take a while. The release includes the desktop UI. You do not need Node, Rust or a compiler.
+
+The ZIP is unsigned. Download from this repository and check the SHA-256 against **SHA256SUMS.txt** on the release page. From PowerShell in your downloads folder run
+
+```powershell
+Get-FileHash .\Lumina-Windows-x64.zip -Algorithm SHA256
+```
+
+### What setup downloads
+
+Setup uses [uv](https://github.com/astral-sh/uv/releases/tag/0.12.19) to install Python 3.12 if needed and the locked backend packages from PyPI and PyTorch. The same build supports CPU and CUDA. Models come directly from their publishers. Setup checks their SHA-256 hashes and runs a startup check in a temporary gallery.
+
+| Feature | Model | Default |
+| --- | --- | --- |
+| Text search, similar photos and scene categories | [OpenCLIP ViT-B/32](https://huggingface.co/laion/CLIP-ViT-B-32-laion2B-s34B-b79K) | 605 MB |
+| Stacks and near duplicates | [DINOv2](https://huggingface.co/timm/vit_large_patch14_dinov2.lvd142m) and [SigLIP](https://huggingface.co/timm/vit_base_patch16_siglip_224.webli) | 1.59 GB |
+| People and face grouping | [InsightFace buffalo_s](https://github.com/deepinsight/insightface/releases/tag/v0.7) | Optional, 128 MB |
+
+**People is off on a fresh install.** InsightFace restricts its pretrained models to non-commercial research. Review the [upstream terms](https://github.com/deepinsight/insightface#license) first. Only if your use is permitted, close Lumina and run the following in PowerShell from the extracted folder. Then reopen Lumina and rescan your folders.
+
+```powershell
+.\backend\.venv\Scripts\python.exe -m scripts.setup_models --include-faces
+```
+
+### Your library
+
+- Add JPEG, PNG, WebP, BMP, TIFF, HEIC or HEIF files. Lumina reads originals in place. Removing a folder from the gallery leaves the files on disk.
+- The app runs a local service on 127.0.0.1 with a per-session token. Photos stay on your PC. The catalog can contain file paths, GPS coordinates, thumbnails and face data. **Keep the entire data folder private.**
+- Choose **Settings & Hardware → Catalog backups → Back up now**. Keep a separate backup of your original photos. For updates, close Lumina, back up the whole `data` folder and extract the new release separately. Copy the old `data\desktop` folder into the new `data` folder before opening the new version. Keep the old copy until you verify the upgrade. Run setup in the new folder and reinstall optional models as needed.
+- To remove Lumina, close it and save any catalogs and originals you want to keep outside the app directory before removing the extracted folder. Shared uv caches and Python installations can remain.
+
+### Troubleshooting
+
+- **Setup stopped** — check disk space and access to GitHub, PyPI, PyTorch and Hugging Face. Run Setup.cmd again. It verifies completed model files and retries missing files. For a checksum error, move only the named damaged file aside first.
+- **Missing runtime or blank window** — check the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) and [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe). If the folder moved, rerun setup before launching.
+- **Slow scan** — start with a smaller folder. For GPU issues, turn off GPU preference in Settings and rescan. Check that the photo drive is connected.
+- **People empty** — see the optional model instructions above and [People controls](docs/DESKTOP.md#people).
 
 ## Starting from a GitHub clone
 
-This repository contains the application source, tests, dependency lockfiles and Windows build scripts. The desktop executable, private gallery, face data, cached models and local environments stay on the original computer.
-
-1. Follow the [Windows prerequisites](#restore-on-windows-x64). From the original workspace, copy only the following model directories to the same paths in your checkout. Preserve the OpenCLIP cache layout and ensure the weight files are readable.
-   - `data/models/insightface/models/buffalo_s/` for face detection and recognition
-   - `data/models/open_clip/` for visual search and categories
-   - `data/grouping/weights/` for DINOv2 and SigLIP. The [grouping guide](docs/GROUPING.md) also explains how to download these two checkpoints.
-2. Run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/restore.ps1` from the repository root to restore dependencies and run the checks.
-3. Run `npm run build:desktop -- -OutputName Lumina-V3.0.exe` to build a launcher for the current checkout. Keep it in this folder. Open it and choose **Add Folder** to index your own photos locally.
-
-## Features
-- **Incremental Indexing (`backend/ingest.py`, `backend/db.py`):** Quick rescans reuse unchanged file metadata. **Verify file integrity** reads every supported file and checks its SHA-256 digest. Lumina records unreadable images and caches 300-pixel WebP thumbnails.
-- **People Clustering (`backend/pipelines/faces.py`):** `insightface` (`buffalo_s` by default, optional `buffalo_l` for new catalogs) with `onnxruntime` (CUDA GPU when available, CPU fallback) + cosine `DBSCAN` clustering and cropped WebP face avatars.
-- **Trips & Locations (`backend/pipelines/locations.py`):** `DBSCAN` (`metric="haversine"`) on EXIF GPS coordinates, automatic split at >48h gaps, and offline naming via `reverse_geocoder`.
-- **Scenes & Categories (`backend/pipelines/scenes.py`):** Memory-safe batched `open_clip` (`ViT-B-32`) encoding, configurable zero-shot category prompts in `backend/config.yaml`, and unsupervised `HDBSCAN` visual theme discovery.
-- **Desktop UI (`frontend/`, `src-tauri/`):** Splash screen polling `/health`, native OS folder picker (`tauri-plugin-dialog`), `@tanstack/react-virtual` virtualized photo grid, full-res Lightbox with EXIF & face boxes, live SSE progress bar (`/events/progress`), and automatic backend process cleanup on exit (`tauri-plugin-shell`).
-
-## Development Quickstart
-
-For the standalone offline grouping engine, see [Precision-first photo grouping](docs/GROUPING.md).
-It writes a separate SQLite database and includes a [labeled accuracy benchmark](grouping_benchmark/README.md).
-The desktop gallery uses the same grouping features with its own catalog, cache and manual corrections.
-
-### Start from source on Windows
-
-Run `npm run dev` from the repository root. Before Tauri starts, the
-`predev` script checks the root CLI and frontend dependencies against their
-npm lockfiles. It runs `npm ci` for missing or mismatched installations and
-uses `uv sync` with Python 3.12 in `backend/.venv`. The repository includes
-`backend/uv.lock`. The development setup enforces that lock. An explicit
-`GALLERY_DEV_BACKEND_URL` skips local Python setup.
-
-The first run requires registry access or populated package caches.
-On success, Tauri starts Vite at 127.0.0.1:5173 and runs the backend from
-source. No installer is created. Run `npm run test:dev` to check the
-dependency setup logic offline using temporary fixtures.
-
 ### Restore on Windows x64
 
-Use a checkout on C with Node 22.16+, npm, uv, Python 3.12, Rust MSVC,
-Visual Studio C++ build tools and the offline model files in `data/models`.
-Use an x64 developer PowerShell with the MSVC linker first on PATH.
-The CUDA tests require an NVIDIA GPU and compatible driver.
+Install Git, Node 22.16+ with npm, Rust stable with the x64 MSVC toolchain and Visual Studio C++ Build Tools with a Windows SDK. Setup locates uv or downloads it. From PowerShell run
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/restore.ps1
+git clone https://github.com/shubhamgargiitd/Lumina.git
+cd Lumina
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1 -Dev
+npm.cmd ci
+npm.cmd --prefix frontend ci
+npm.cmd run build:desktop
+.\Lumina.exe
 ```
 
-The first run needs PyPI, the PyTorch CUDA 12.6 index, npm and any missing
-Cargo crates. The restore enforces the checked-in Python lockfile with `uv sync --locked`.
-The project uses the GPU ONNX Runtime wheel for both GPU and CPU execution.
-Installing the CPU wheel alongside it can overwrite the same Python module.
-Both npm projects use `npm ci` and Cargo tests use `--locked`.
-
-Add `-Build` only for the final package. Keep the MSI together with
-all external CAB files under `src-tauri/target/release/bundle/msi`.
-To test a staged backend without downloading packages, run
-`backend\.venv\Scripts\python.exe scripts/verify_release.py`. This uses the
-Python standard library, Node 22.16+ and disposable galleries to exercise CPU
-and CUDA inference, image search, thumbnail retrieval and graceful shutdown.
-Each mode restarts the backend against the same temporary database to check
-settings, photo IDs, thumbnail availability and the original fixture bytes.
-The CPU pass checks the TypeScript HTTP client against the running backend's
-OpenAPI schema. Only native IPC and file dialog imports are stubbed in that
-check. The source check still uses esbuild and the development Python environment.
+Use `npm.cmd run dev` for live development. It checks the lockfiles and starts Vite and Tauri. Development uses `data/gallery.db`. The built launcher uses `data/desktop/gallery.db`. Keep the launcher alongside the backend directory.
 
 ### Check an existing Windows build
 
-In PowerShell, set `$release` to the directory containing both executables,
-`_internal` and `models`. The desktop check requires an interactive Windows
-session. It starts with an isolated WebView profile and gallery.
-
 ```powershell
-$release = (Resolve-Path 'src-tauri/target/release').Path
-backend\.venv\Scripts\python.exe scripts/verify_release.py --release $release
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify_shell.ps1 -ReleaseDir $release
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify_shell.ps1 -WorkspaceExe .\Lumina.exe
+.\backend\.venv\Scripts\python.exe scripts/verify_release.py --workspace --device cpu --without-faces
 ```
 
-Use `--device cpu` to test on a machine without CUDA. To check a split MSI,
-pass the full installer path to `scripts/verify_installer.ps1 -Msi` and the
-matching staged application directory to `-ReleaseDir`. This checks the file
-identifiers and sizes in the external cabinets against the MSI, compares both
-executable hashes and writes SHA256SUMS.txt next to the package. It uses the
-WiX 3.14.1 deployment libraries in Tauri's cache. Supply `-WixDir` to use
-another installed copy. Installation and uninstallation still require a
-separate test in a clean Windows profile.
+The checks use temporary galleries. The shell check requires an interactive Windows session. See [benchmarks](docs/BENCHMARKS.md) for performance measurements.
 
-### Performance and face recognition
+### Package a Windows ZIP
 
-See [the benchmark guide](docs/BENCHMARKS.md) for reproducible indexing, memory,
-paging and model comparisons. The [desktop guide](docs/DESKTOP.md) explains
-how to try the optional larger pack in a separate catalog. Keep all models,
-private images, labels and generated reports outside source control.
+Build the launcher first, then run `backend\.venv\Scripts\python.exe scripts/package_windows.py` from a Git checkout. The script writes the ZIP and SHA256SUMS.txt to `release-archive/`. Only runtime source files, guides, setup scripts and Lumina.exe go into the ZIP.
 
-### Backend tests
-```powershell
-backend\.venv\Scripts\python.exe -m pytest backend\tests -v
-```
+### Packaging as a PyInstaller sidecar
 
-### Packaging as a PyInstaller Sidecar
-```powershell
-npm run build:sidecar
-```
+The experimental `npm.cmd run build:sidecar` workflow stages local models and builds a separate MSI with external CAB files. It requires additional dependencies, disk space and local weights including buffalo_s. Keep that build private and check all third-party terms before distributing anything containing weights. The GitHub download uses the ZIP workflow above.
+
+See [all guides](docs/README.md) for backups, the standalone grouping engine and development notes.

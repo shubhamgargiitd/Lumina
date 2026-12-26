@@ -380,7 +380,8 @@ export function PeopleView({
           No recurring people found yet
         </h2>
         <p className="mt-1 max-w-sm text-xs text-zinc-500">
-          People clusters appear automatically once faces appear across at least two photos.
+          Check Settings &amp; Hardware for the optional face model. With it installed,
+          people appear here after matching faces are found in at least two photos.
           {unassignedFaces > 0
             ? ` (${unassignedFaces} singleton face detections currently unassigned.)`
             : ""}

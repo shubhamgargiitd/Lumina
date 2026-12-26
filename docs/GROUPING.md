@@ -1,5 +1,7 @@
 # Offline photo grouping
 
+For the desktop app, see [Stacks and duplicates](DESKTOP.md#stacks-and-duplicates). This guide covers the standalone command-line tool.
+
 Run the engine from the repository root with Python 3.12. It has no dependency on the
 gallery API, the application database, or the desktop shell. The inputs are a photo
 directory and a directory with two local model files. The only output is a dedicated
@@ -7,16 +9,16 @@ SQLite database and its SQLite sidecars. Keep the database outside the input tre
 
 ## Setup
 
-This checkout already has a backend virtual environment. The examples below use it.
+The examples use the backend environment created by [source setup](../README.md#restore-on-windows-x64).
 For a separate installation, create a Python 3.12 environment and install
-[lumina_grouping/requirements.txt](lumina_grouping/requirements.txt).
+[lumina_grouping/requirements.txt](../lumina_grouping/requirements.txt).
 For fixture generation and tests use
 [grouping_benchmark/requirements.txt](../grouping_benchmark/requirements.txt), which includes
 the engine requirements. Choose a matching pair of PyTorch and torchvision wheels for
 the machine. The engine can run on CPU.
 
 The following optional setup command downloads the two pinned FP32 checkpoints, about
-1.59 GB combined. It verifies each SHA-256 against [weights.py](lumina_grouping/weights.py).
+1.59 GB combined. It verifies each SHA-256 against [weights.py](../lumina_grouping/weights.py).
 You can also copy a verified weights directory to an offline machine.
 
 ```powershell
@@ -60,7 +62,9 @@ for group in groups:
     print(group.status, group.group_type, group.member_ids)
 ```
 
-## What the engine accepts
+<details>
+<summary>How the engine decides which photos to group</summary>
+
 
 1. Full-file SHA-256 establishes binary identity, even for unreadable image bytes.
    A photo ID combines its relative path and content hash. Copies at different paths
@@ -79,7 +83,7 @@ for group in groups:
    score is `grid_drift * sqrt(coverage * inlier_match_count) / max(0.025, median_error)`.
    Conflicting capture instants block edit classification. When the two images
    share a pixel grid, a stationary burst can pass all of the spatial checks.
-   The [pixel verifier](lumina_grouping/photometry.py) also requires identical
+   The [pixel verifier](../lumina_grouping/photometry.py) also requires identical
    decoded pixels, a reproducible JPEG conversion or a consistent colour change.
    It tests JPEG quantization and chroma sampling in memory. It never writes a
    trial conversion to either input.
@@ -92,18 +96,20 @@ for group in groups:
    DINO score only with stronger semantic similarity and substantial geometric support.
    A registered burst just below either visual floor goes to review even when its
    DINO score is below the ordinary stack's review range. The thresholds are in
-   [rules.py](lumina_grouping/rules.py) and each database.
+   [rules.py](../lumina_grouping/rules.py) and each database.
    Missing or incompatible timestamps never authorize automatic stacking. There is no
    filesystem modification-time fallback.
 5. Each join requires all cross-pairs to pass. Missing pairs veto the join. A strong A–B
    and B–C cannot pull A and C together without their own evidence. Uncertain pairs
    and conflicting positive edges are separate two-member review suggestions.
 
-Input extensions are listed in [catalog.py](lumina_grouping/catalog.py). EXIF orientation
+Input extensions are listed in [catalog.py](../lumina_grouping/catalog.py). EXIF orientation
 is applied in memory. The first image of a multi-frame container is used. The scanner
 skips symbolic links and directory junctions. It records decoder errors in `photos.error`.
 A read error that prevents hashing aborts the scan. The benchmark's DNG conversion is a
 fixture preparation step. The engine itself expects ordinary decoded photo formats.
+
+</details>
 
 ## Inspect evidence and make corrections
 

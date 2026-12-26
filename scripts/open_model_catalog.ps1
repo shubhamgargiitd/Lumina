@@ -1,7 +1,8 @@
 # Use a dedicated persistent catalog and WebView profile for model comparisons.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root 'Lumina-V3.0.exe'
+$exe = Join-Path $root 'Lumina.exe'
+if (!(Test-Path -LiteralPath $exe)) { $exe = Join-Path $root 'Lumina-V3.0.exe' }
 $catalog = Join-Path $root 'data\model-comparison'
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Build the workspace app first: $exe" }
 if (!(Test-Path -LiteralPath (Join-Path $root 'data\models\insightface\models\buffalo_l'))) {

@@ -19,6 +19,7 @@ from backend.config import AppConfig
 from backend.db import Database
 from backend.ingest import FolderOfflineError, IngestSummary, ingest_folder
 from backend.models import ProgressEvent, ProgressStats
+from backend.pipelines.face_adapter import OfflineModelError
 from backend.pipelines.faces import run_face_pipeline
 from backend.pipelines.locations import run_location_pipeline
 from backend.pipelines.scenes import run_scene_pipeline
@@ -680,6 +681,14 @@ class BackgroundWorker:
                     self.config.hardware,
                     **face_kwargs,  # type: ignore[arg-type]
                 )
+            except OfflineModelError:
+                # An absent optional pack leaves photos pending for a later rescan.
+                # Report broken or partially installed packs instead of hiding them.
+                if (self.models_dir / "insightface" / "models" / self.config.faces.model_name).exists():
+                    raise
+                face_res = {"faces_detected": 0}
+                note += " · People skipped (face model not installed)"
+                logger.info("Skipping People because the optional face model is not installed")
             except InterruptedError:
                 if self._stop_event.is_set():
                     return None

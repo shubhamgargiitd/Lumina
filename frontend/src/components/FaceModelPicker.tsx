@@ -8,6 +8,13 @@ export function FaceModelPicker({ settings, saving, onChange }: {
   const options = settings.face_model_options;
   if (!options) return null;
   const model = settings.faces.model_name;
+  if (!options.installed.length) return <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3.5">
+    <h3 className="text-sm">People is off</h3>
+    <p className="mt-2 text-xs leading-relaxed text-zinc-400">
+      Face recognition needs an optional InsightFace model. See the desktop guide for model terms
+      and setup. After installing the model, reopen Lumina and rescan your folders.
+    </p>
+  </section>;
   return <section className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-3.5">
     <label className="flex items-center justify-between gap-3 text-sm">
       Face recognition model
