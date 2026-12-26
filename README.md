@@ -6,6 +6,8 @@ Browse, search and organize photos on **Windows x64**. Lumina indexes folders in
 
 ## Install and open
 
+**Private People build** · If you have **Lumina-Windows-x64-People.zip**, start at step 2. This ZIP includes the 128 MB InsightFace `buffalo_s` archive. **Setup.cmd installs People automatically** without a separate face model download or prompt. The other models and Python dependencies still require internet access. Review the [InsightFace terms](https://github.com/deepinsight/insightface#license) before setup. The pretrained model is restricted to non-commercial research.
+
 1. Download **Lumina-Windows-x64.zip** under Releases. GitHub’s **Source code** archives are for developers and omit the executable.
 2. Right-click the ZIP, choose **Extract All** and pick a short, writable location outside cloud sync. Keep the extracted folder together.
 3. Double-click **Setup.cmd** inside the folder containing **Lumina.exe**. Leave the window open until it reports success. First setup needs internet access and several GB of downloads.
@@ -16,7 +18,7 @@ Use a 64-bit Intel or AMD Windows PC. Allow **15 GB of free space** for setup an
 The ZIP is unsigned. Download from this repository and check the SHA-256 against **SHA256SUMS.txt** on the release page. From PowerShell in your downloads folder run
 
 ```powershell
-Get-FileHash .\Lumina-Windows-x64.zip -Algorithm SHA256
+Get-FileHash .\Lumina-Windows-x64*.zip -Algorithm SHA256
 ```
 
 ### What setup downloads
@@ -29,7 +31,7 @@ Setup uses [uv](https://github.com/astral-sh/uv/releases/tag/0.12.19) to install
 | Stacks and near duplicates | [DINOv2](https://huggingface.co/timm/vit_large_patch14_dinov2.lvd142m) and [SigLIP](https://huggingface.co/timm/vit_base_patch16_siglip_224.webli) | 1.59 GB |
 | People and face grouping | [InsightFace buffalo_s](https://github.com/deepinsight/insightface/releases/tag/v0.7) | Optional, 128 MB |
 
-**People is off on a fresh install.** InsightFace restricts its pretrained models to non-commercial research. Review the [upstream terms](https://github.com/deepinsight/insightface#license) first. Only if your use is permitted, close Lumina and run the following in PowerShell from the extracted folder. Then reopen Lumina and rescan your folders.
+**Standard ZIP only** · People is off on a fresh standard install. InsightFace restricts its pretrained models to non-commercial research. Review the [upstream terms](https://github.com/deepinsight/insightface#license) first. Only if your use is permitted, close Lumina and run the following in PowerShell from the extracted folder. Then reopen Lumina and rescan your folders.
 
 ```powershell
 .\backend\.venv\Scripts\python.exe -m scripts.setup_models --include-faces
@@ -79,6 +81,8 @@ The checks use temporary galleries. The shell check requires an interactive Wind
 ### Package a Windows ZIP
 
 Build the launcher first, then run `backend\.venv\Scripts\python.exe scripts/package_windows.py` from a Git checkout. The script writes the ZIP and SHA256SUMS.txt to `release-archive/`. Only runtime source files, guides, setup scripts and Lumina.exe go into the ZIP.
+
+For the private research build, append `--include-faces`. The packager checks the original `data/models/insightface/models/buffalo_s.zip` against its pinned SHA-256 and includes just that model archive. The ZIP and checksum go to `release-archive/people/`. Confirm redistribution rights with InsightFace before sharing a build containing weights.
 
 ### Packaging as a PyInstaller sidecar
 

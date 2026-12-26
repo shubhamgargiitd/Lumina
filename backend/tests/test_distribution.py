@@ -11,6 +11,30 @@ from backend.worker import BackgroundWorker, ProgressBroadcaster
 from scripts import setup_models
 
 
+def test_bundled_face_archive_is_used_without_requesting_a_download(tmp_path, monkeypatch):
+    archive = tmp_path / "bundled/buffalo_s.zip"
+    archive.parent.mkdir()
+    archive.write_bytes(b"verified test archive")
+    monkeypatch.setattr(setup_models, "FACE_HASH", sha256(archive.read_bytes()).hexdigest())
+    imported, downloads = [], []
+    monkeypatch.setattr("backend.pipelines.face_adapter.import_local_face_model",
+                        lambda source, models, **kwargs: imported.append((source, models)))
+    monkeypatch.setattr(setup_models, "fetch", lambda url, *args: downloads.append(url))
+    setup_models.setup(tmp_path / "data", include_faces=False)
+    assert imported == [(archive, tmp_path / "data/models")]
+    assert len(downloads) == 3 and setup_models.FACE_URL not in downloads
+    archive.write_bytes(b"corrupted")
+    with pytest.raises(ValueError, match="Checksum"):
+        setup_models.setup(tmp_path / "data", include_faces=False)
+    assert len(imported) == 1
+
+
+def test_standard_zip_does_not_install_face_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup_models, "setup_faces", lambda *args: pytest.fail("unexpected face install"))
+    monkeypatch.setattr(setup_models, "fetch", lambda *args: None)
+    setup_models.setup(tmp_path / "data", include_faces=False)
+
+
 def test_diagnostics_supports_hash_and_percent_in_paths(tmp_path):
     path = tmp_path / "gallery #1 100%.db"
     Database(path).close()

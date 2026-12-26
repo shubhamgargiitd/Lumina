@@ -46,8 +46,29 @@ def fetch(url: str, path: Path, expected: str) -> None:
     print(f"Verified {path.name}", flush=True)
 
 
+def setup_faces(models: Path, bundled: Path | None = None) -> None:
+    if bundled is not None:
+        verify(bundled, FACE_HASH)
+        print("Installing the included InsightFace model for non-commercial research.", flush=True)
+    from backend.pipelines.face_adapter import import_local_face_model, inspect_face_model_dir
+
+    pack = models / "insightface/models/buffalo_s"
+    if pack.exists():
+        if not inspect_face_model_dir(pack, model_name="buffalo_s").usable:
+            raise ValueError(f"Invalid face model. Move {pack} aside and retry.")
+    else:
+        archive = bundled or pack.with_suffix(".zip")
+        if bundled is None:
+            fetch(FACE_URL, archive, FACE_HASH)
+        import_local_face_model(archive, models, model_name="buffalo_s", overwrite=True)
+    print("Verified People model", flush=True)
+
+
 def setup(data: Path, include_faces: bool) -> None:
     models = data / "models"
+    bundle = data.parent / "bundled" / "buffalo_s.zip"
+    if bundle.is_file() or include_faces:
+        setup_faces(models, bundle if bundle.is_file() else None)
     # Use the same snapshot layout as OpenCLIP and the existing installer.
     repo = models / "open_clip" / ("models--" + CLIP.replace("/", "--"))
     ref = repo / "refs/main"
@@ -62,18 +83,6 @@ def setup(data: Path, include_faces: bool) -> None:
     for model in (DINO, SIGLIP):
         fetch(f"https://huggingface.co/timm/{model.model}/resolve/{model.revision}/model.safetensors",
               data / "grouping/weights" / model.filename, model.sha256)
-    if include_faces:
-        from backend.pipelines.face_adapter import import_local_face_model, inspect_face_model_dir
-
-        pack = models / "insightface/models/buffalo_s"
-        if pack.exists():
-            if not inspect_face_model_dir(pack, model_name="buffalo_s").usable:
-                raise ValueError(f"Invalid face model. Move {pack} aside and retry.")
-        else:
-            archive = pack.with_suffix(".zip")
-            fetch(FACE_URL, archive, FACE_HASH)
-            import_local_face_model(archive, models, model_name="buffalo_s", overwrite=True)
-        print("Verified optional People model", flush=True)
 
 
 if __name__ == "__main__":
