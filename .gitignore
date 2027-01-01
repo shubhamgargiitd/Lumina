@@ -32,3 +32,8 @@ frontend/dist/
 src-tauri/target/
 src-tauri/gen/
 src-tauri/binaries/*.exe
+
+# Keep private release copies and local history backups out of Git.
+*People*.zip
+buffalo_*.zip
+*.bundle

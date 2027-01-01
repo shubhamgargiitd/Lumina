@@ -25,7 +25,7 @@ Deleting an album leaves its photos in the library. Use **Undo** to reverse the 
 
 ## People
 
-In the private People build, **Setup.cmd** installs the included `buffalo_s` model. With the standard ZIP, follow the [model terms and setup instructions](../README.md#what-setup-downloads) to enable People. Rescan existing folders to pick up faces in photos indexed before installation.
+Follow the [model terms and setup instructions](../README.md#what-setup-downloads) to enable People. Rescan existing folders to pick up faces in photos indexed before installation.
 
 **Minimum appearances** starts at five distinct photos. Named profiles stay visible. Choose **Show all** to see smaller groups.
 

@@ -10,7 +10,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "Lumina-Windows-x64"
 FIXED = {
-    "README.md", "Setup.cmd", "docs/DESKTOP.md", "docs/BENCHMARKS.md",
+    "LICENSE", "README.md", "Setup.cmd", "docs/DESKTOP.md", "docs/BENCHMARKS.md",
     "backend/uv.lock", "backend/pyproject.toml", "backend/config.yaml",
     "scripts/setup.ps1", "scripts/setup_models.py", "scripts/verify_startup.py",
     "scripts/open_model_catalog.ps1",
